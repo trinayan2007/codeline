@@ -130,18 +130,22 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
             if let Err(e) = mask.sync() {
               json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("Sync failed: {}", e) } })
             } else {
-              // Collect File Mapping
+              // Collect File Mapping — every symbol (not just top-level), with its
+              // structural parent so the dashboard can render the real nesting
+              // (class/impl -> methods) instead of flattening it away.
               let mut files_map: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
               for n in mask.index.graph.nodes() {
-                if !n.id.split('#').nth(1).unwrap_or("").contains('/') {
-                  let sym_info = json!({
-                    "id": n.id.clone(),
-                    "name": n.name.clone(),
-                    "kind": format!("{:?}", n.kind),
-                    "file": n.file.clone(),
-                  });
-                  files_map.entry(n.file.clone()).or_default().push(sym_info);
-                }
+                let scope = n.id.split('#').nth(1).unwrap_or("");
+                let parent = scope.rfind('/').map(|idx| format!("{}#{}", n.file, &scope[..idx]));
+                let sym_info = json!({
+                  "id": n.id.clone(),
+                  "name": n.name.clone(),
+                  "kind": format!("{:?}", n.kind),
+                  "file": n.file.clone(),
+                  "parent": parent,
+                  "line": n.span.start_line,
+                });
+                files_map.entry(n.file.clone()).or_default().push(sym_info);
               }
 
               // Collect nodes list
