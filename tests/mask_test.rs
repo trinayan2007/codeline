@@ -232,3 +232,36 @@ fn renaming_inside_replace_body_is_detected_and_warned() {
         "must warn that callers were not rewritten"
     );
 }
+
+#[test]
+fn replace_body_that_destroys_the_symbol_is_reported_as_failed() {
+    let root = fixture("vanish");
+    two_file_repo(&root);
+    let mut mask = Mask::open(&root).unwrap();
+
+    let view = mask.read("a.py#fn:helper").unwrap();
+    // Comment out the def line entirely — nothing parses as a symbol here
+    // anymore. The write still lands on disk (CAS checks "did you read the
+    // current body", not syntax), but the receipt must say so honestly
+    // instead of misreporting it as a rename.
+    let receipt = mask
+        .replace_body(
+            "a.py#fn:helper",
+            "# def helper():\n#     return 1",
+            &view.content_hash,
+        )
+        .unwrap();
+
+    assert!(
+        !receipt.ok,
+        "a write that destroys the symbol must not be reported as ok"
+    );
+    assert!(receipt.new_ids.is_empty());
+    assert!(
+        receipt
+            .warnings
+            .iter()
+            .any(|w| w.contains("no symbol now parses")),
+        "must warn plainly instead of claiming a rename"
+    );
+}

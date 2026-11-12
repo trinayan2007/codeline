@@ -625,6 +625,30 @@ impl Mask {
                     .map(|n| n.id.clone())
                     .collect();
                 new_ids.sort();
+
+                if new_ids.is_empty() {
+                    // Nothing parses as a symbol at the old location anymore — the
+                    // edit was already written to disk (CAS is "did you write what
+                    // you read", not a syntax checker), but it's dishonest to call
+                    // this success. Surface it plainly so the caller rolls back
+                    // instead of trusting a graph that no longer matches the file.
+                    warnings.push(
+                        "the edit was written to disk, but no symbol now parses at the old \
+                         location — the new code is likely syntactically broken; use undo \
+                         to roll back"
+                            .into(),
+                    );
+                    return Ok(EditReceipt {
+                        ok: false,
+                        symbol: id.to_string(),
+                        new_hash: None,
+                        id_changed: true,
+                        new_ids,
+                        impact: Vec::new(),
+                        warnings,
+                    });
+                }
+
                 warnings.push(
                     "the edit changed the symbol's name — callers of the old name were NOT \
                      rewritten; use rename for coordinated renames"
