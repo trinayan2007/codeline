@@ -51,7 +51,7 @@ impl Lang {
 /// Owned array (not `&[Lang]`): a static may *contain* interior mutability
 /// (the `OnceCell`s), but a static reference may not *borrow* a temporary that
 /// has it (E0492).
-static REGISTRY: [Lang; 6] = [
+static REGISTRY: [Lang; 10] = [
     Lang {
         name: "python",
         extensions: &["py", "pyi"],
@@ -68,8 +68,19 @@ static REGISTRY: [Lang; 6] = [
     },
     Lang {
         name: "typescript",
-        extensions: &["ts", "tsx", "mts", "cts"],
+        extensions: &["ts", "mts", "cts"],
         language: tree_sitter_typescript::language_typescript,
+        query_src: include_str!("../queries/typescript.scm"),
+        compiled: OnceCell::new(),
+    },
+    // .tsx is NOT plain TypeScript — it needs the TSX grammar variant (adds
+    // JSX syntax) or every React component's markup parses as a syntax error.
+    // The two grammars share the same non-JSX node types, so the same tags
+    // query works for both.
+    Lang {
+        name: "tsx",
+        extensions: &["tsx"],
+        language: tree_sitter_typescript::language_tsx,
         query_src: include_str!("../queries/typescript.scm"),
         compiled: OnceCell::new(),
     },
@@ -92,6 +103,27 @@ static REGISTRY: [Lang; 6] = [
         extensions: &["java"],
         language: tree_sitter_java::language,
         query_src: include_str!("../queries/java.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "c",
+        extensions: &["c", "h"],
+        language: tree_sitter_c::language,
+        query_src: include_str!("../queries/c.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "html",
+        extensions: &["html", "htm"],
+        language: tree_sitter_html::language,
+        query_src: include_str!("../queries/html.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "css",
+        extensions: &["css"],
+        language: tree_sitter_css::language,
+        query_src: include_str!("../queries/css.scm"),
         compiled: OnceCell::new(),
     },
 ];

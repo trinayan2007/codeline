@@ -53,6 +53,13 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({ nodeView, onSave, onRena
       case 'tsx':
       case 'mts': return 'typescript';
       case 'rs': return 'rust';
+      case 'go': return 'go';
+      case 'java': return 'java';
+      case 'c':
+      case 'h': return 'c';
+      case 'html':
+      case 'htm': return 'html';
+      case 'css': return 'css';
       default: return 'plaintext';
     }
   };

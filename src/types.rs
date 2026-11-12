@@ -31,6 +31,12 @@ pub enum SymbolKind {
     /// A whole file. Currently unused as a node but reserved so the graph can
     /// carry file-level nodes when the write layer needs them.
     File,
+    /// A C/C++ `union`. Not a container — unions don't nest methods.
+    Union,
+    /// An HTML element identified by its `id` attribute.
+    Element,
+    /// A CSS rule, named after its first class/id selector.
+    Rule,
 }
 
 impl SymbolKind {
@@ -64,6 +70,9 @@ impl SymbolKind {
             SymbolKind::TypeAlias => "type",
             SymbolKind::Impl => "impl",
             SymbolKind::File => "file",
+            SymbolKind::Union => "union",
+            SymbolKind::Element => "el",
+            SymbolKind::Rule => "rule",
         }
     }
 
@@ -81,6 +90,9 @@ impl SymbolKind {
             "constant" => SymbolKind::Constant,
             "type" => SymbolKind::TypeAlias,
             "impl" => SymbolKind::Impl,
+            "union" => SymbolKind::Union,
+            "element" => SymbolKind::Element,
+            "rule" => SymbolKind::Rule,
             _ => return None,
         })
     }

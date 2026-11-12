@@ -395,7 +395,7 @@ export const App: React.FC = () => {
 
           <div className="picker-supported">
             <span className="picker-supported-label">SUPPORTED</span>
-            {['Python', 'JavaScript', 'TypeScript', 'Rust', 'Go', 'Java'].map(lang => (
+            {['Python', 'JavaScript', 'TypeScript', 'React', 'Rust', 'Go', 'Java', 'C', 'HTML', 'CSS'].map(lang => (
               <span key={lang} className="picker-lang-tag">{lang}</span>
             ))}
           </div>

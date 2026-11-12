@@ -524,3 +524,82 @@ fn unchanged_files_are_skipped_on_refresh() {
     let (changed, deleted) = index.refresh(&root).unwrap();
     assert_eq!((changed, deleted), (0, 0), "no-op refresh must touch nothing");
 }
+
+#[test]
+fn c_functions_are_extracted_and_calls_resolve() {
+    let root = fixture("c-basic");
+    write(
+        &root,
+        "util.c",
+        "int add(int a, int b) {\n    return a + b;\n}\n\nint helper(void) {\n    return add(1, 2);\n}\n",
+    );
+    write(
+        &root,
+        "point.c",
+        "struct Point {\n    int x;\n    int y;\n};\n\nenum Color {\n    RED,\n    BLUE\n};\n",
+    );
+
+    let index = Index::build(&root).unwrap();
+    assert!(index.graph.node("util.c#fn:add").is_some());
+    assert!(index.graph.node("util.c#fn:helper").is_some());
+    assert!(index.graph.node("point.c#struct:Point").is_some());
+    assert!(index.graph.node("point.c#enum:Color").is_some());
+
+    let hits = index.graph.impact("util.c#fn:add", 2);
+    assert!(
+        hits.iter().any(|h| h.id == "util.c#fn:helper"),
+        "helper() calling add() must resolve"
+    );
+}
+
+#[test]
+fn css_rules_are_extracted_by_selector() {
+    let root = fixture("css-basic");
+    write(
+        &root,
+        "app.css",
+        ".btn {\n    color: red;\n}\n\n#header {\n    height: 40px;\n}\n",
+    );
+
+    let index = Index::build(&root).unwrap();
+    assert!(index.graph.node("app.css#rule:btn").is_some());
+    assert!(index.graph.node("app.css#rule:header").is_some());
+}
+
+#[test]
+fn html_elements_with_id_are_extracted_but_class_is_ignored() {
+    let root = fixture("html-basic");
+    write(
+        &root,
+        "index.html",
+        "<html>\n  <body>\n    <div id=\"header\" class=\"nav\">hi</div>\n    <section id=\"main\"></section>\n  </body>\n</html>\n",
+    );
+
+    let index = Index::build(&root).unwrap();
+    assert!(index.graph.node("index.html#el:header").is_some());
+    assert!(index.graph.node("index.html#el:main").is_some());
+    // "nav" is a class, not an id — must NOT be picked up by the #eq? guard.
+    assert!(index.graph.node("index.html#el:nav").is_none());
+}
+
+#[test]
+fn tsx_files_parse_jsx_without_syntax_errors() {
+    // .tsx needs the TSX grammar, not plain TypeScript — JSX markup is a
+    // syntax error under the plain grammar. This is exactly the condition
+    // the write-path's pre-write syntax guard checks, so getting this wrong
+    // would make every valid React component look "broken" to `replace_body`.
+    let lang = sharingan::lang::detect(Path::new("Button.tsx")).expect("tsx must be recognized");
+    assert_eq!(lang.name, "tsx");
+
+    let source = "export function Button({ label }: { label: string }) {\n  return <button className=\"btn\">{label}</button>;\n}\n";
+    let tree = sharingan::parse::parse(lang, source).expect("grammar must initialize");
+    assert!(
+        !tree.root_node().has_error(),
+        "valid JSX must not be reported as a syntax error"
+    );
+
+    let root = fixture("tsx-basic");
+    write(&root, "Button.tsx", source);
+    let index = Index::build(&root).unwrap();
+    assert!(index.graph.node("Button.tsx#fn:Button").is_some());
+}

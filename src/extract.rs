@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::QueryCursor;
+use tree_sitter::{Query, QueryCursor, QueryMatch, QueryPredicateArg};
 
 use crate::hashing;
 use crate::identity::{self, Segment};
@@ -140,6 +140,9 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     let mut cursor = QueryCursor::new();
 
     for m in cursor.matches(query, tree.root_node(), src) {
+        if !predicates_satisfied(query, m.pattern_index, &m, src) {
+            continue;
+        }
         let mut name: Option<&str> = None;
         let mut target: Option<&str> = None;
         let mut module: Option<&str> = None;
@@ -303,7 +306,7 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
             // Class/struct field annotations type the receiver path the way
             // call sites spell it: `self.repo` / `this.repo`.
             let prefix = match lang.name {
-                "javascript" | "typescript" | "java" => "this",
+                "javascript" | "typescript" | "tsx" | "java" => "this",
                 _ => "self",
             };
             bindings.push(Binding {
@@ -454,6 +457,40 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     }
 
     FileArtifacts { nodes, contains, refs, imports, heritage, bindings, reexports }
+}
+
+/// Evaluate a match's `#eq?`/`#not-eq?` text predicates (the only ones any
+/// `.scm` file here uses — e.g. HTML's "this attribute's name is literally
+/// `id`", which no amount of grammar structure alone can express, since
+/// `id="x"` and `class="x"` are shaped identically). Unknown predicates are
+/// left unenforced rather than silently dropping every match.
+fn predicates_satisfied(query: &Query, pattern_index: usize, m: &QueryMatch, src: &[u8]) -> bool {
+    let text_of = |arg: &QueryPredicateArg| -> Option<String> {
+        match arg {
+            QueryPredicateArg::Capture(idx) => m
+                .captures
+                .iter()
+                .find(|c| c.index == *idx)
+                .and_then(|c| c.node.utf8_text(src).ok())
+                .map(str::to_string),
+            QueryPredicateArg::String(s) => Some(s.to_string()),
+        }
+    };
+    for pred in query.general_predicates(pattern_index) {
+        let is_eq = match pred.operator.as_ref() {
+            "eq?" => true,
+            "not-eq?" => false,
+            _ => continue,
+        };
+        if pred.args.len() != 2 {
+            continue;
+        }
+        let (a, b) = (text_of(&pred.args[0]), text_of(&pred.args[1]));
+        if (a == b) != is_eq {
+            return false;
+        }
+    }
+    true
 }
 
 /// A receiver/binding path we can type: a bare identifier, `self`/`this`, or a

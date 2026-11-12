@@ -14,9 +14,11 @@ extract → resolve → graph). The write layer and MCP server sit on top of it 
 |-------|-------|
 | File walk (gitignore-aware, parallel) | ✅ |
 | Content hashing + incremental diff | ✅ |
-| Tree-sitter parse (Python, JS, TS, Rust, Go, Java) | ✅ |
+| Tree-sitter parse (Python, JS, TS, TSX/React, Rust, Go, Java, C, HTML, CSS) | ✅ |
 | Go: methods nested under receiver types, package-qualified call resolution | ✅ |
 | Java: implicit-`this` calls, typed fields (bare access), package imports | ✅ |
+| TSX uses the real JSX grammar (not plain TypeScript) — markup isn't a syntax error | ✅ |
+| HTML/CSS: landmark-level symbols (`id` elements, selector rules) — no call graph, by design | ✅ |
 | Symbol extraction + **stable identity** | ✅ |
 | CONTAINS + confidence-scored CALLS edges | ✅ |
 | Import-aware resolution (module path → file; external → no fake edges) | ✅ |
@@ -31,7 +33,7 @@ extract → resolve → graph). The write layer and MCP server sit on top of it 
 | MCP server — stdio (Claude Desktop/Code, Cursor) + HTTP w/ bearer auth (ChatGPT) | ✅ |
 | Web dashboard API (`serve-web`) | ✅ |
 | End-to-end tests (`tests/pipeline_test.rs`, `tests/mask_test.rs`) | ✅ |
-| LSP-augmented resolution (seam open in `resolve.rs`), embedding search backend, Go/Java grammars | ⛔ next |
+| LSP-augmented resolution (seam open in `resolve.rs`), embedding search backend | ⛔ next |
 
 ## Connect an AI to the mask
 

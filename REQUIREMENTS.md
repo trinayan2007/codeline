@@ -156,9 +156,13 @@ Currently supported languages with tree-sitter grammars:
 - Python
 - JavaScript
 - TypeScript
+- TSX (React) — uses the dedicated JSX-aware grammar, not plain TypeScript
 - Rust
 - Go
 - Java
+- C — functions, structs, unions, enums, typedefs; no import/module resolution (C has none)
+- HTML — elements identified by `id`; no call graph
+- CSS — rules keyed by selector; no call graph
 
 ## Architecture Components
 
