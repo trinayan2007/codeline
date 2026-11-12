@@ -10,7 +10,7 @@
 //! let index = Index::build(std::path::Path::new(".")).unwrap();
 //! println!("{} symbols", index.graph.node_count());
 //! for hit in index.graph.impact("src/lib.rs#fn:main", 3) {
-//!     println!("[d{} c{:.2}] {}", hit.depth, hit.confidence, hit.id);
+//!     println!("[d{}] {}", hit.depth, hit.id);
 //! }
 //! ```
 

@@ -13,25 +13,39 @@
 //!
 //! Properties the tools online don't give you:
 //!
-//!   * **Refusal.** A name imported from outside the repo produces NO edge.
+//!   * **Refusal, not a confidence score.** Every edge in this graph is a
+//!     claim the resolver is *certain* about — not "probably," not "best
+//!     guess, 40% sure." The moment a name has more than one plausible
+//!     target with nothing to pick between them, resolution stops and
+//!     produces NO edge, the same way an external import already produces
+//!     none. A number attached to a guess doesn't make the guess less wrong;
+//!     it just dresses it up. An agent reading the graph follows an edge or
+//!     it doesn't exist — there's no "read it, but suspiciously" in between,
+//!     so a confidence score never changed what got read, only what got
+//!     claimed. Better to never claim the uncertain ones.
 //!   * **Determinism.** Sorted candidates, total tie-breaks: the same repo
 //!     always produces the byte-identical graph.
 //!   * **Annotation-powered receivers without an LSP.** `def f(u: User)` /
 //!     `constructor(private repo: UserRepo)` / `let x: Foo` all type the
 //!     receiver straight from the AST.
 //!
-//! Confidence ladder (documented contract):
-//!   0.95  self/this method found on own type · unique global candidate
-//!   0.90  self/this via base chain · import path lands on exactly 1 file
-//!   0.85  typed-receiver hit · single same-file candidate · re-export hop
-//!   0.75  import path lands on several files (best proximity) · method cap
-//!   0.70  import missed but a local definition shadows it
-//!   0.60  several same-file candidates (document order)
-//!   0.40  ambiguous cross-file guess, ranked by directory proximity
-//!   none  external import → refuse
+//! Resolution ladder (documented contract — every rung either resolves with
+//! certainty or falls through to the next; the last rung refuses):
+//!   1. self/this/cls → own type, walking the base chain
+//!   2. typed receiver (constructor binding, param/field/local annotation)
+//!   3. import path lands on exactly one file in the repo (re-export chains
+//!      chased up to 3 hops)
+//!   4. import path leads nowhere, but exactly one same-file definition
+//!      shadows the name (a real scoping rule, not a guess)
+//!   5. the name is unique across the whole repo
+//!   6. exactly one same-file definition, among several repo-wide
+//!   refuse  — import path matches zero files (external) or several (which
+//!            one applies is genuinely unknown); multiple same-file or
+//!            multiple cross-file candidates with nothing to break the tie
 //!
-//! The LSP seam: a language server's answers enter at 1.0 later; everything
-//! below becomes fallback. Nothing downstream changes.
+//! The LSP seam: a language server's answer enters at the top of this ladder
+//! later: an exact type immediately resolves, no fallback needed. Nothing
+//! downstream changes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -170,11 +184,10 @@ impl<'a, 'g> Ctx<'a, 'g> {
         &self,
         module_path: &str,
         target: &str,
-        from_file: &str,
         lang: &str,
         depth: u32,
         visited: &mut HashSet<String>,
-    ) -> Option<(SymbolId, f32)> {
+    ) -> Option<SymbolId> {
         let files = self.files_matching(module_path, lang);
         if files.is_empty() {
             return None;
@@ -196,12 +209,11 @@ impl<'a, 'g> Ctx<'a, 'g> {
             .collect();
         let pool = if top.is_empty() { &direct } else { &top };
         match pool.len() {
-            1 => return Some((pool[0].id.clone(), 0.90)),
+            1 => return Some(pool[0].id.clone()),
             0 => {}
-            _ => {
-                let best = best_by_proximity(pool, from_file);
-                return Some((best.id.clone(), 0.75));
-            }
+            // The import path matches this module, but more than one file
+            // defines the name — genuinely ambiguous, refuse.
+            _ => return None,
         }
 
         if depth == 0 {
@@ -237,10 +249,10 @@ impl<'a, 'g> Ctx<'a, 'g> {
 
             for (module, next_target) in hops {
                 if let Module::Internal(path) = normalize_module(module, f, flang) {
-                    if let Some((id, conf)) =
-                        self.via_module(&path, next_target, from_file, flang, depth - 1, visited)
+                    if let Some(id) =
+                        self.via_module(&path, next_target, flang, depth - 1, visited)
                     {
-                        return Some((id, conf.min(0.85)));
+                        return Some(id);
                     }
                 }
             }
@@ -285,10 +297,9 @@ pub fn resolve_heritage(table: &SymbolTable, facts: &Facts) -> (Vec<Edge>, Class
                 if types.is_empty() { all } else { types }
             };
             let target = import.map(|i| i.target.as_str()).unwrap_or(&h.base);
-            let Some((base_id, confidence)) =
-                pick(&ctx, &base_candidates, target, file, subject.lang, import)
+            let Some(base_id) = pick(&ctx, &base_candidates, target, file, subject.lang, import)
             else {
-                continue; // base is external (framework class) — refuse
+                continue; // base is external (framework class), or ambiguous — refuse
             };
             if base_id == subject.id {
                 continue;
@@ -297,7 +308,6 @@ pub fn resolve_heritage(table: &SymbolTable, facts: &Facts) -> (Vec<Edge>, Class
                 from: subject.id.clone(),
                 to: base_id.clone(),
                 kind: if h.implements { EdgeKind::Implements } else { EdgeKind::Extends },
-                confidence,
             });
             bases.entry(subject.id.clone()).or_default().push(base_id);
         }
@@ -336,15 +346,8 @@ pub fn compute_overrides(table: &SymbolTable, bases: &ClassBases) -> Vec<Edge> {
             if parent.name != subject.name || !parent.kind.is_container() {
                 continue;
             }
-            if let Some((shadowed, conf)) =
-                find_method_in_chain(table, bases, class_id, &node.name, 1)
-            {
-                edges.push(Edge {
-                    from: node.id.clone(),
-                    to: shadowed,
-                    kind: EdgeKind::Overrides,
-                    confidence: conf,
-                });
+            if let Some(shadowed) = find_method_in_chain(table, bases, class_id, &node.name, 1) {
+                edges.push(Edge { from: node.id.clone(), to: shadowed, kind: EdgeKind::Overrides });
             }
         }
     }
@@ -383,15 +386,14 @@ fn find_method_in_chain(
     class_id: &str,
     method: &str,
     start_depth: u32,
-) -> Option<(SymbolId, f32)> {
+) -> Option<SymbolId> {
     let mut frontier: Vec<String> = vec![class_id.to_string()];
     for depth in 0..8u32 {
         let mut next = Vec::new();
         for cid in &frontier {
             if depth >= start_depth {
                 if let Some(id) = method_on_type(table, cid, method) {
-                    let conf = if depth == 0 { 0.95 } else { 0.90 };
-                    return Some((id, conf));
+                    return Some(id);
                 }
             }
             if let Some(bs) = bases.get(cid.as_str()) {
@@ -421,8 +423,8 @@ pub fn resolve_calls(
     let ctx = Ctx::new(table, facts);
     let mut edges = Vec::new();
     for r in refs {
-        if let Some((from, to, confidence)) = resolve_ref_inner(&ctx, r, bases) {
-            edges.push(Edge { from, to, kind: EdgeKind::Calls, confidence });
+        if let Some((from, to)) = resolve_ref_inner(&ctx, r, bases) {
+            edges.push(Edge { from, to, kind: EdgeKind::Calls });
         }
     }
     edges
@@ -430,9 +432,8 @@ pub fn resolve_calls(
 
 /// HTML pages → the CSS rules they actually use, by `class`/`id` name. Not a
 /// call — several rules legitimately apply to one page at once (that's the
-/// whole point of a cascade), so every matching `Rule` is linked, each at
-/// full confidence (an exact selector-name match is not a guess the way an
-/// ambiguous function name is).
+/// whole point of a cascade), so every matching `Rule` is linked, not just
+/// the "best" one the way an ambiguous function call would refuse instead.
 pub fn resolve_style_refs(
     table: &SymbolTable,
     file_style_refs: &HashMap<String, Vec<String>>,
@@ -456,66 +457,54 @@ pub fn resolve_style_refs(
                 .collect();
             rules.sort_by(|a, b| a.id.cmp(&b.id));
             for rule in rules {
-                edges.push(Edge {
-                    from: page.id.clone(),
-                    to: rule.id.clone(),
-                    kind: EdgeKind::Imports,
-                    confidence: 1.0,
-                });
+                edges.push(Edge { from: page.id.clone(), to: rule.id.clone(), kind: EdgeKind::Imports });
             }
         }
     }
     edges
 }
 
-/// Resolve a single call site → `(enclosing symbol, target, confidence)`.
-/// Exposed so the write layer (rename) can ask per-site questions.
+/// Resolve a single call site → `(enclosing symbol, target)`. Exposed so the
+/// write layer (rename) can ask per-site questions.
 pub fn resolve_ref(
     table: &SymbolTable,
     r: &RawRef,
     facts: &Facts,
     bases: &ClassBases,
-) -> Option<(SymbolId, SymbolId, f32)> {
+) -> Option<(SymbolId, SymbolId)> {
     let ctx = Ctx::new(table, facts);
     resolve_ref_inner(&ctx, r, bases)
 }
 
-fn resolve_ref_inner(
-    ctx: &Ctx,
-    r: &RawRef,
-    bases: &ClassBases,
-) -> Option<(SymbolId, SymbolId, f32)> {
+fn resolve_ref_inner(ctx: &Ctx, r: &RawRef, bases: &ClassBases) -> Option<(SymbolId, SymbolId)> {
     let file_nodes = ctx.table.file_nodes(&r.file);
     // A call at file top level has no owning symbol (yet).
     let from = enclosing(file_nodes, r.site_byte)?;
 
-    let resolved = if r.method {
+    let to = if r.method {
         resolve_method_call(ctx, r, from, bases)
     } else {
         let (cands, import) = ctx.lookup(&r.file, &r.name);
         let target = import.map(|i| i.target.as_str()).unwrap_or(&r.name);
         pick(ctx, &cands, target, &r.file, r.lang, import)
     };
-    resolved.map(|(to, confidence)| (from.id.clone(), to, confidence))
+    to.map(|to| (from.id.clone(), to))
 }
 
-/// Method-call resolution, strongest signal first:
-///   self/this/cls → own type, then base chain (0.95 / 0.90)
-///   typed receiver (annotation, param, field, constructor) → that type's
-///     chain (≤0.85, scaled by how sure the type resolution was)
-///   fallback → name tiers, capped at 0.75 (receiver truly unknown)
-fn resolve_method_call(
-    ctx: &Ctx,
-    r: &RawRef,
-    from: &Node,
-    bases: &ClassBases,
-) -> Option<(SymbolId, f32)> {
+/// Method-call resolution, strongest signal first — each rung either
+/// resolves with certainty or falls through to the next:
+///   1. self/this/cls → own type, walking the base chain
+///   2. receiver is an imported package/module (`util.Helper()`) → resolve
+///      the member inside that module's files
+///   3. receiver has a known type (annotation or constructor binding) →
+///      resolve that type, then walk its method chain
+///   4. receiver's type is unknown → fall back to plain name resolution,
+///      which only succeeds if the name is unambiguous repo-wide
+fn resolve_method_call(ctx: &Ctx, r: &RawRef, from: &Node, bases: &ClassBases) -> Option<SymbolId> {
     if let Some(recv) = &r.receiver {
         if matches!(recv.as_str(), "self" | "this" | "cls") {
             if let Some(class_id) = enclosing_class(ctx.table, from) {
-                if let Some(hit) =
-                    find_method_in_chain(ctx.table, bases, &class_id, &r.name, 0)
-                {
+                if let Some(hit) = find_method_in_chain(ctx.table, bases, &class_id, &r.name, 0) {
                     return Some(hit);
                 }
             }
@@ -531,10 +520,10 @@ fn resolve_method_call(
                 normalize_module(imp.module.as_deref().unwrap_or(""), &r.file, r.lang)
             {
                 let mut visited = HashSet::new();
-                if let Some((id, conf)) =
-                    ctx.via_module(&path, &r.name, &r.file, r.lang, REEXPORT_HOPS, &mut visited)
+                if let Some(id) =
+                    ctx.via_module(&path, &r.name, r.lang, REEXPORT_HOPS, &mut visited)
                 {
-                    return Some((id, conf.min(0.85)));
+                    return Some(id);
                 }
             }
             return None; // external package — no fake edges
@@ -550,21 +539,18 @@ fn resolve_method_call(
                 if types.is_empty() { all } else { types }
             };
             let target = import.map(|i| i.target.as_str()).unwrap_or(&b.ctor);
-            if let Some((class_id, ctor_conf)) =
-                pick(ctx, &type_candidates, target, &r.file, r.lang, import)
-            {
-                if let Some((target_id, _)) =
-                    find_method_in_chain(ctx.table, bases, &class_id, &r.name, 0)
+            if let Some(class_id) = pick(ctx, &type_candidates, target, &r.file, r.lang, import) {
+                if let Some(target_id) = find_method_in_chain(ctx.table, bases, &class_id, &r.name, 0)
                 {
-                    return Some((target_id, 0.85f32.min(ctor_conf)));
+                    return Some(target_id);
                 }
             }
         }
     }
-    // Receiver unknown: name matching may still guess, but must stay humble.
+    // Receiver unknown: only a repo-wide-unambiguous name resolves here —
+    // pick() already refuses anything with more than one candidate.
     let (cands, _) = ctx.lookup(&r.file, &r.name);
     pick(ctx, &cands, &r.name, &r.file, r.lang, None)
-        .map(|(id, conf)| (id, conf.min(0.75)))
 }
 
 /// The type enclosing a symbol, walking out through nested functions.
@@ -611,8 +597,9 @@ fn same_lang_family(a: &str, b: &str) -> bool {
     a == b || (JS_FAMILY.contains(&a) && JS_FAMILY.contains(&b))
 }
 
-/// Choose the best target from `candidates` for `target_name` used in
-/// `from_file`. See the confidence ladder at the top of this module.
+/// Choose the target for `target_name` used in `from_file`, or refuse if more
+/// than one candidate is plausible with nothing to break the tie. See the
+/// resolution ladder documented at the top of this module.
 fn pick(
     ctx: &Ctx,
     candidates: &[&Node],
@@ -620,7 +607,7 @@ fn pick(
     from_file: &str,
     lang: &str,
     import: Option<&Import>,
-) -> Option<(SymbolId, f32)> {
+) -> Option<SymbolId> {
     // Never let a name collision cross a language boundary: a CSS rule or a
     // C union sharing a name with some unrelated function is not a call
     // target, and a C function must never resolve to a same-named Python
@@ -639,38 +626,35 @@ fn pick(
         .filter(|n| n.file == from_file)
         .collect();
 
-    // --- Tier 1: the file explicitly imported this name. ---
+    // --- The file explicitly imported this name. ---
     if let Some(imp) = import {
         if let Some(module) = &imp.module {
             match normalize_module(module, from_file, lang) {
                 Module::Internal(path) => {
                     let mut visited = HashSet::new();
-                    if let Some(hit) = ctx.via_module(
-                        &path,
-                        target_name,
-                        from_file,
-                        lang,
-                        REEXPORT_HOPS,
-                        &mut visited,
-                    ) {
-                        return Some(hit);
+                    if let Some(id) =
+                        ctx.via_module(&path, target_name, lang, REEXPORT_HOPS, &mut visited)
+                    {
+                        return Some(id);
                     }
-                    // Imported, but the path leads nowhere in the repo.
-                    if let Some(l) = local.first() {
-                        return Some((l.id.clone(), 0.70)); // local shadow
-                    }
-                    return None; // external — no fake edges
+                    // Imported, but the path leads nowhere in the repo. A
+                    // single same-file definition shadowing it is a real
+                    // scoping rule, not a guess; more than one is ambiguous.
+                    return match local.len() {
+                        1 => Some(local[0].id.clone()),
+                        _ => None, // external, or shadow itself ambiguous
+                    };
                 }
                 Module::External => {
-                    if let Some(l) = local.first() {
-                        return Some((l.id.clone(), 0.70));
-                    }
-                    return None;
+                    return match local.len() {
+                        1 => Some(local[0].id.clone()),
+                        _ => None,
+                    };
                 }
             }
         }
         if candidates.len() == 1 {
-            return Some((candidates[0].id.clone(), 0.85));
+            return Some(candidates[0].id.clone());
         }
     }
 
@@ -678,45 +662,18 @@ fn pick(
         return None;
     }
 
-    // --- Tier 2: unambiguous or locally-defined names. ---
+    // --- Unambiguous by name, or unambiguous within this file. ---
     if candidates.len() == 1 {
-        return Some((candidates[0].id.clone(), 0.95));
+        return Some(candidates[0].id.clone());
     }
     if local.len() == 1 {
-        return Some((local[0].id.clone(), 0.85));
-    }
-    if !local.is_empty() {
-        return Some((local[0].id.clone(), 0.60));
+        return Some(local[0].id.clone());
     }
 
-    // --- Tier 3: ambiguous cross-file guess, ranked by directory proximity. ---
-    let best = best_by_proximity(candidates, from_file);
-    Some((best.id.clone(), 0.40))
-}
-
-/// Deterministic "closest cousin": most shared leading directory components,
-/// ties broken by smallest id.
-fn best_by_proximity<'a>(nodes: &[&'a Node], from_file: &str) -> &'a Node {
-    nodes
-        .iter()
-        .copied()
-        .min_by(|a, b| {
-            dir_proximity(&b.file, from_file)
-                .cmp(&dir_proximity(&a.file, from_file))
-                .then_with(|| a.id.cmp(&b.id))
-        })
-        .expect("best_by_proximity called with empty slice")
-}
-
-/// Shared leading directory components between two file paths.
-fn dir_proximity(a: &str, b: &str) -> usize {
-    let dir_a = a.rsplit_once('/').map_or("", |(d, _)| d);
-    let dir_b = b.rsplit_once('/').map_or("", |(d, _)| d);
-    dir_a
-        .split('/')
-        .zip(dir_b.split('/'))
-        .take_while(|(x, y)| x == y)
-        .count()
+    // More than one same-file candidate, or several cross-file candidates
+    // with no local one to prefer: genuinely ambiguous. Refuse rather than
+    // guess which one actually runs.
+    None
 }
 
 /// A module path, classified: does it plausibly live in this repo?

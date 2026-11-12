@@ -21,7 +21,7 @@ extract → resolve → graph). The write layer and MCP server sit on top of it 
 | HTML is one node per page (not per element), linked to the CSS rules it references (`class`/`id`) and the JS it calls (inline event handlers) — real cross-language edges, not guesses | ✅ |
 | Per-language namespaces: name resolution never crosses an unrelated language boundary (a CSS rule and a C function can share a name safely) | ✅ |
 | Symbol extraction + **stable identity** | ✅ |
-| CONTAINS + confidence-scored CALLS edges | ✅ |
+| CONTAINS + CALLS edges — every edge is certain, not a confidence-weighted guess; ambiguous names refuse rather than resolve | ✅ |
 | Import-aware resolution (module path → file; external → no fake edges) | ✅ |
 | Aliased imports, Python relative imports, barrel/`__init__` re-export chasing | ✅ |
 | Receiver inference: `self.x()` / `this.x()` / constructor bindings / **type annotations** (params, locals, fields) | ✅ |
@@ -119,7 +119,7 @@ src/
   walk.rs            gitignore-aware parallel file discovery
   parse.rs           tree-sitter wrapper
   extract.rs         AST → scoped, code-bearing nodes + refs
-  resolve.rs         call sites → confidence-scored CALLS edges
+  resolve.rs         call sites → CALLS edges (certain, or refused)
   graph.rs           in-memory graph + impact()/context() queries
   pipeline.rs        the orchestrator: build() + incremental update()
   main.rs            CLI driver

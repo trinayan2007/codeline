@@ -215,7 +215,8 @@ fn tool_definitions() -> Value {
         {
             "name": "context",
             "description": "360° view of one symbol: signature, location, and every relationship — \
-                what it calls, what calls it, what it contains, inheritance and overrides, each with confidence. \
+                what it calls, what calls it, what it contains, inheritance and overrides. Every relationship \
+                listed is certain, not a guess — ambiguous ones are simply not in the graph. \
                 Use this BEFORE editing to understand a symbol's place. Cheaper than reading whole files.",
             "inputSchema": {
                 "type": "object",
@@ -236,10 +237,9 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "impact",
-            "description": "Blast radius: everything that may be affected if this symbol changes, \
-                with depth and path confidence (1.0 = certain chain, <0.5 = speculative). \
-                Traverses calls AND override/dispatch relationships. Use before risky edits and after \
-                editing shared code.",
+            "description": "Blast radius: everything that may be affected if this symbol changes, with \
+                depth (hops away). Traverses calls AND override/dispatch relationships. Use before risky \
+                edits and after editing shared code.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -295,10 +295,10 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "rename",
-            "description": "Rename a symbol EVERYWHERE: its definition, every call site resolving to it with \
-                confidence ≥0.8, and import statements — across all files, atomically. \
-                Low-confidence sites are listed but not touched; review them. Always prefer this over \
-                editing names via replace_body.",
+            "description": "Rename a symbol EVERYWHERE: its definition, every call site that resolves to it \
+                with certainty, and import statements — across all files, atomically. A call site too \
+                ambiguous to resolve was never linked to this symbol in the first place, so it's left alone. \
+                Always prefer this over editing names via replace_body.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

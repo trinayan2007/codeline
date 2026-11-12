@@ -19,7 +19,7 @@ shaped so that layer drops in without rework.
 | Gitignore-aware parallel file walking | ripgrep (`ignore` crate) | The walk is never the bottleneck |
 | Per-file content hashing for incremental diff | Cursor (Merkle tree) | Only re-parse what changed; the reason Cursor *feels* good |
 | Blast-radius / impact as a single answer | GitNexus `impact` | Agents shouldn't chain 10 graph queries for one question |
-| Confidence-scored edges | GitNexus | Be honest when name-resolution is ambiguous instead of lying |
+| Refuse-rather-than-guess resolution | GitNexus (the hard way — they shipped a confidence score on ambiguous guesses, then had to retrofit refusal after finding it misled agents) | An edge means certain. Ambiguous name, several candidates, nothing to break the tie → no edge, not a number dressing up a guess |
 | **Stable symbol identity across edits** | *nobody ships this* | The keystone. Without it, an edit looks like delete+add and every edge breaks |
 
 ## Pipeline (the "main algorithm")
@@ -51,8 +51,8 @@ shaped so that layer drops in without rework.
                     │                              stable across body edits & byte shifts
    ┌────────────────▼────────────────┐
    │ 6. RESOLVE   (resolve.rs)        │  import-aware: module path → target file;
-   │              CALLS edges         │  external imports → NO edge (no lies);
-   │                                  │  deterministic tie-breaks, scored 0.4–0.95
+   │              CALLS edges         │  external or ambiguous → NO edge, ever;
+   │                                  │  deterministic — same repo, same graph
    └────────────────┬────────────────┘
                     │  nodes + edges
    ┌────────────────▼────────────────┐
@@ -88,17 +88,26 @@ body, for "did this actually change") so identity and location are decoupled.
 
 Every "partial support" language in the existing tools resolves calls by bare
 name — which silently fabricates edges (`join()` linking to some random local
-`join`). Ours is **import-aware and honest**:
+`join`). Ours is **import-aware, and every edge is a certainty, not a guess**:
 
 1. If the calling file imported the name with a module path, map that path onto
    actual repo files (`auth.service` → `auth/service.py`, `../lib/util` resolved
-   against the importer, `crate::graph` → `src/graph.rs`) and link there — 0.90.
+   against the importer, `crate::graph` → `src/graph.rs`) and link there.
 2. If the module resolves to nothing in the repo (stdlib, npm package, external
-   crate), emit **no edge at all**. A missing edge is recoverable; a false edge
-   destroys agent trust.
-3. Otherwise fall through unique-global (0.95) → same-file (0.85) → ambiguous
-   ranked by directory proximity (0.40), with fully deterministic tie-breaks —
-   the same repo always produces byte-identical graphs.
+   crate) — or to *more than one* file with nothing to pick between them —
+   emit **no edge at all**. A missing edge is recoverable; a false edge
+   destroys agent trust, and a number attached to a guess doesn't make it less
+   of a guess.
+3. Otherwise: resolve if the name is unique repo-wide, or unique within the
+   calling file. More than one candidate in either pool, with nothing else to
+   break the tie, refuses rather than picking one. Fully deterministic — the
+   same repo always produces the byte-identical graph.
+
+There is deliberately no confidence score anywhere in the graph. An agent
+reading the graph either finds an edge and follows it, or doesn't — a number
+on a guess never changed which tokens it read, only what the graph claimed to
+know. So every edge claims certainty, and the ones that aren't certain simply
+don't exist.
 
 ## Incremental updates are targeted, not global
 

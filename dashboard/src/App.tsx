@@ -21,7 +21,6 @@ interface RichEdge {
   from: string;
   to: string;
   kind: string;
-  confidence: number;
 }
 
 interface NodeView {
@@ -43,7 +42,6 @@ interface ContextView {
   related: {
     id: string;
     relation: string;
-    confidence: number;
     signature: string;
   }[];
 }
@@ -51,7 +49,6 @@ interface ContextView {
 interface ImpactHit {
   id: string;
   depth: number;
-  confidence: number;
 }
 
 interface LogEntry {

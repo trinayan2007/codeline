@@ -80,7 +80,7 @@ fn main() -> Result<()> {
                 eprintln!("no callers found for `{symbol}` — is the id exact? try `symbols`.");
             }
             for h in hits {
-                println!("[d{} c{:.2}] {}", h.depth, h.confidence, h.id);
+                println!("[d{}] {}", h.depth, h.id);
             }
         }
         Cmd::Context { path, symbol } => {

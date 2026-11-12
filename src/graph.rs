@@ -102,61 +102,43 @@ impl Graph {
             .unwrap_or_default()
     }
 
-    /// Blast radius v2: everything that may be affected by changing `id`, in
-    /// one call — the primitive that saves an agent ten query round-trips.
+    /// Blast radius: everything that may be affected by changing `id`, in one
+    /// call — the primitive that saves an agent ten query round-trips.
     ///
-    /// Two upgrades over plain reverse-BFS on CALLS:
+    /// Dispatch-aware: OVERRIDES edges are traversed both ways. Changing
+    /// `Dog.speak` affects callers of `Animal.speak` (their call may dispatch
+    /// to the changed override), and changing `Animal.speak` affects
+    /// everything overriding it. Name-only tools miss this entirely.
     ///
-    ///  * **Dispatch-aware.** OVERRIDES edges are traversed both ways: changing
-    ///    `Dog.speak` affects callers of `Animal.speak` (their call may
-    ///    dispatch to the changed override), and changing `Animal.speak`
-    ///    affects everything overriding it. Name-only tools miss this entirely.
-    ///  * **Confidence-carrying.** Each hit reports the best worst-edge
-    ///    confidence over all discovered paths (widest-path search), so an
-    ///    agent can filter to "only what's ≥0.8 certain to be affected"
-    ///    instead of drowning in speculative hits.
-    ///
-    /// Results are sorted by (depth, id) — deterministic and diffable.
+    /// Every edge here was certain enough to exist at all (see `resolve.rs`'s
+    /// refusal rules), so there's nothing to rank by reliability — this is
+    /// plain reverse BFS, reporting the shortest depth at which each symbol
+    /// is reachable. Results are sorted by (depth, id) — deterministic and
+    /// diffable.
     pub fn impact(&self, id: &str, max_depth: u32) -> Vec<ImpactHit> {
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
+        use std::collections::VecDeque;
 
-        // Widest-path Dijkstra: maximize the minimum edge confidence.
-        // Confidence is scaled to integer milli-units for a total order.
-        let mut best: HashMap<SymbolId, (u32, u32)> = HashMap::new(); // id → (conf_milli, depth)
-        let mut heap: BinaryHeap<(u32, Reverse<u32>, SymbolId)> = BinaryHeap::new();
-        heap.push((1000, Reverse(0), id.to_string()));
+        let mut depth_of: HashMap<SymbolId, u32> = HashMap::new();
+        let mut queue: VecDeque<(SymbolId, u32)> = VecDeque::new();
+        depth_of.insert(id.to_string(), 0);
+        queue.push_back((id.to_string(), 0));
 
-        while let Some((conf, Reverse(depth), cur)) = heap.pop() {
-            match best.get(&cur) {
-                Some(&(c, d)) if c > conf || (c == conf && d <= depth) => continue,
-                _ => {}
-            }
-            best.insert(cur.clone(), (conf, depth));
+        while let Some((cur, depth)) = queue.pop_front() {
             if depth == max_depth {
                 continue;
             }
-            for (next, edge_conf) in self.affected_neighbors(&cur) {
-                let nconf = conf.min((edge_conf * 1000.0) as u32);
-                let ndepth = depth + 1;
-                let better = match best.get(&next) {
-                    Some(&(c, d)) => nconf > c || (nconf == c && ndepth < d),
-                    None => true,
-                };
-                if better {
-                    heap.push((nconf, Reverse(ndepth), next));
+            for next in self.affected_neighbors(&cur) {
+                if !depth_of.contains_key(&next) {
+                    depth_of.insert(next.clone(), depth + 1);
+                    queue.push_back((next, depth + 1));
                 }
             }
         }
 
-        let mut out: Vec<ImpactHit> = best
+        let mut out: Vec<ImpactHit> = depth_of
             .into_iter()
             .filter(|(hit_id, _)| hit_id != id)
-            .map(|(hit_id, (conf, depth))| ImpactHit {
-                id: hit_id,
-                depth,
-                confidence: conf as f32 / 1000.0,
-            })
+            .map(|(hit_id, depth)| ImpactHit { id: hit_id, depth })
             .collect();
         out.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
         out
@@ -164,19 +146,16 @@ impl Graph {
 
     /// Who is one hop "upstream" in the may-be-affected sense: direct callers,
     /// plus both directions of OVERRIDES (dynamic dispatch aliasing).
-    fn affected_neighbors(&self, id: &str) -> Vec<(SymbolId, f32)> {
+    fn affected_neighbors(&self, id: &str) -> Vec<SymbolId> {
         let mut out = Vec::new();
         for e in self.in_edges(id) {
-            match e.kind {
-                EdgeKind::Calls | EdgeKind::Overrides => {
-                    out.push((e.from.clone(), e.confidence))
-                }
-                _ => {}
+            if matches!(e.kind, EdgeKind::Calls | EdgeKind::Overrides) {
+                out.push(e.from.clone());
             }
         }
         for e in self.out_edges(id) {
             if e.kind == EdgeKind::Overrides {
-                out.push((e.to.clone(), e.confidence));
+                out.push(e.to.clone());
             }
         }
         out
@@ -229,11 +208,9 @@ pub struct Context<'a> {
     pub overridden_by: Vec<&'a Edge>,
 }
 
-/// One entry in a blast radius: how far away, and how sure we are the path
-/// there is real (the weakest edge along the strongest path).
+/// One entry in a blast radius: how far away, in call/override hops.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImpactHit {
     pub id: SymbolId,
     pub depth: u32,
-    pub confidence: f32,
 }

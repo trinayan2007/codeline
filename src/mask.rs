@@ -60,9 +60,6 @@ fn check_syntax(file: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Call sites at or above this confidence get rewritten by `rename`; the rest
-/// are reported for review instead of touched.
-const RENAME_CONFIDENCE: f32 = 0.8;
 /// How many blast-radius entries a receipt carries.
 const IMPACT_LIMIT: usize = 25;
 const IMPACT_DEPTH: u32 = 3;
@@ -104,7 +101,6 @@ pub struct SearchHit {
 pub struct RelatedSymbol {
     pub id: String,
     pub relation: String,
-    pub confidence: f32,
     pub signature: String,
 }
 
@@ -129,7 +125,7 @@ pub struct EditReceipt {
     pub id_changed: bool,
     /// Ids now rooted where the old symbol was, when `id_changed`.
     pub new_ids: Vec<String>,
-    /// Who may be affected: the blast radius, best-confidence-first paths.
+    /// Who may be affected: the blast radius, shortest depth first.
     pub impact: Vec<ImpactHit>,
     pub warnings: Vec<String>,
 }
@@ -140,8 +136,6 @@ pub struct RenameReceipt {
     pub new_id: Option<String>,
     pub rewritten_sites: usize,
     pub files_changed: Vec<String>,
-    /// Sites that resolve here below the confidence bar — NOT touched.
-    pub skipped_low_confidence: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -286,7 +280,7 @@ impl Mask {
         self.sync()?;
         let node = self.node(id)?.clone();
         let mut related = Vec::new();
-        let mut push = |other: &str, relation: &str, confidence: f32| {
+        let mut push = |other: &str, relation: &str| {
             let signature = self
                 .index
                 .graph
@@ -296,7 +290,6 @@ impl Mask {
             related.push(RelatedSymbol {
                 id: other.to_string(),
                 relation: relation.to_string(),
-                confidence,
                 signature,
             });
         };
@@ -309,7 +302,7 @@ impl Mask {
                 EdgeKind::Overrides => "overrides",
                 EdgeKind::Imports => "imports",
             };
-            push(&e.to, rel, e.confidence);
+            push(&e.to, rel);
         }
         for e in self.index.graph.in_edges(id) {
             let rel = match e.kind {
@@ -320,7 +313,7 @@ impl Mask {
                 EdgeKind::Overrides => "overridden_by",
                 EdgeKind::Imports => "imported_by",
             };
-            push(&e.from, rel, e.confidence);
+            push(&e.from, rel);
         }
         related.sort_by(|a, b| a.relation.cmp(&b.relation).then_with(|| a.id.cmp(&b.id)));
         Ok(ContextView {
@@ -478,8 +471,10 @@ impl Mask {
     }
 
     /// Graph-aware rename: rewrites the definition, every call site that
-    /// resolves here with confidence ≥ 0.8, and import statements binding the
-    /// name. Lower-confidence sites are reported, not touched.
+    /// resolves here, and import statements binding the name. A call site
+    /// only exists in `call_sites_of` at all if resolution was certain it
+    /// targets this symbol — anything ambiguous never became an edge, so
+    /// there's nothing here to filter by confidence anymore.
     pub fn rename(&mut self, id: &str, new_name: &str) -> Result<RenameReceipt> {
         self.sync()?;
         if !is_identifier(new_name) {
@@ -493,7 +488,6 @@ impl Mask {
 
         // Collect every rewrite site as (file, byte_of_name_occurrence).
         let mut sites: Vec<(String, usize)> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
 
         // 1. The definition: first whole-word occurrence of the name in the
         //    definition's first line.
@@ -504,11 +498,7 @@ impl Mask {
         // 2. Call sites, from per-site resolution. `site_byte` is the start of
         //    the call expression (`obj.foo()` points at `obj`), so locate the
         //    name within a short window after it.
-        for (file, site_byte, conf) in self.index.call_sites_of(id) {
-            if conf < RENAME_CONFIDENCE {
-                skipped.push(format!("{file}@{site_byte} (confidence {conf:.2})"));
-                continue;
-            }
+        for (file, site_byte) in self.index.call_sites_of(id) {
             let bytes = self.read_file(&file)?;
             let window_end = (site_byte + 200).min(bytes.len());
             if let Some(off) = find_word(&bytes[..window_end], old_name.as_bytes(), site_byte) {
@@ -564,17 +554,12 @@ impl Mask {
             })
             .map(|n| n.id.clone());
 
-        let mut warnings = Vec::new();
-        if !skipped.is_empty() {
-            warnings.push("low-confidence call sites were NOT rewritten — review them".into());
-        }
         Ok(RenameReceipt {
             ok: true,
             new_id,
             rewritten_sites: sites.len(),
             files_changed: files,
-            skipped_low_confidence: skipped,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 

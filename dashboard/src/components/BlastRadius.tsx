@@ -4,7 +4,6 @@ import { ShieldAlert, Info, Radio } from 'lucide-react';
 interface ImpactHit {
   id: string;
   depth: number;
-  confidence: number;
 }
 
 interface BlastRadiusProps {
@@ -21,12 +20,6 @@ export const BlastRadius: React.FC<BlastRadiusProps> = ({ symbolId, hits, onSele
       </div>
     );
   }
-
-  const getConfidenceClass = (conf: number) => {
-    if (conf >= 0.85) return 'conf-high';
-    if (conf >= 0.60) return 'conf-mid';
-    return 'conf-low';
-  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -111,7 +104,7 @@ export const BlastRadius: React.FC<BlastRadiusProps> = ({ symbolId, hits, onSele
                     {sym}
                   </span>
                   <div style={{ display: 'flex', gap: '6px', fontFamily: 'var(--font-mono)' }}>
-                    <span 
+                    <span
                       style={{
                         fontSize: '0.65rem',
                         background: 'rgba(6,182,212,0.1)',
@@ -122,9 +115,6 @@ export const BlastRadius: React.FC<BlastRadiusProps> = ({ symbolId, hits, onSele
                       }}
                     >
                       DEPTH: {hit.depth}
-                    </span>
-                    <span className={`confidence-badge ${getConfidenceClass(hit.confidence)}`}>
-                      {(hit.confidence * 100).toFixed(0)}%
                     </span>
                   </div>
                 </div>

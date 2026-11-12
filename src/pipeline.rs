@@ -435,10 +435,11 @@ impl Index {
 
     // -- write-layer lookups ---------------------------------------------------
 
-    /// Every call site that resolves to `target`, as `(file, site_byte,
-    /// confidence)`. The write layer's rename uses this to rewrite exactly the
-    /// right identifiers — and to report the low-confidence ones it skipped.
-    pub fn call_sites_of(&self, target: &str) -> Vec<(String, usize, f32)> {
+    /// Every call site that resolves to `target`, as `(file, site_byte)`. The
+    /// write layer's rename uses this to rewrite exactly the right
+    /// identifiers — a site only appears here at all if resolution was
+    /// certain it targets `target`.
+    pub fn call_sites_of(&self, target: &str) -> Vec<(String, usize)> {
         let Some(node) = self.graph.node(target) else { return Vec::new() };
         let name = node.name.clone();
         let table = SymbolTable::new(&self.graph);
@@ -449,9 +450,9 @@ impl Index {
         files.sort();
         for file in files {
             for r in self.file_refs[file.as_str()].iter().filter(|r| r.name == name) {
-                if let Some((_, to, conf)) = resolve::resolve_ref(&table, r, &facts, &bases) {
+                if let Some((_, to)) = resolve::resolve_ref(&table, r, &facts, &bases) {
                     if to == *target {
-                        out.push((file.clone(), r.site_byte, conf));
+                        out.push((file.clone(), r.site_byte));
                     }
                 }
             }
@@ -478,12 +479,7 @@ impl Index {
             self.graph.add_node(node);
         }
         for (parent, child) in art.contains {
-            self.graph.add_edge(Edge {
-                from: parent,
-                to: child,
-                kind: EdgeKind::Contains,
-                confidence: 1.0,
-            });
+            self.graph.add_edge(Edge { from: parent, to: child, kind: EdgeKind::Contains });
         }
         self.file_refs.insert(rel.clone(), art.refs);
         self.file_imports.insert(rel.clone(), art.imports);

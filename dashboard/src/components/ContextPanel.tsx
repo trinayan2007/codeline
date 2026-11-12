@@ -4,7 +4,6 @@ import { ArrowUpRight, ArrowDownLeft, Network, ShieldCheck } from 'lucide-react'
 interface RelatedSymbol {
   id: string;
   relation: string;
-  confidence: number;
   signature: string;
 }
 
@@ -65,12 +64,6 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({ context, onSelectSym
     }
   };
 
-  const getConfidenceClass = (conf: number) => {
-    if (conf >= 0.85) return 'conf-high';
-    if (conf >= 0.60) return 'conf-mid';
-    return 'conf-low';
-  };
-
   const relationsKeys = Object.keys(groupedRelations).sort();
 
   return (
@@ -117,9 +110,6 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({ context, onSelectSym
                       <div className="relation-meta">
                         <span style={{ fontStyle: 'italic', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {item.signature}
-                        </span>
-                        <span className={`confidence-badge ${getConfidenceClass(item.confidence)}`}>
-                          {(item.confidence * 100).toFixed(0)}%
                         </span>
                       </div>
                     </div>

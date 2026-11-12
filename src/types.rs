@@ -150,11 +150,11 @@ pub struct Node {
 /// How two symbols relate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EdgeKind {
-    /// Structural parent → child (class contains method). Always confidence 1.0.
+    /// Structural parent → child (class contains method).
     Contains,
-    /// Caller → callee. Confidence reflects name-resolution certainty.
+    /// Caller → callee.
     Calls,
-    /// Importer → imported symbol/module. (Reserved; not emitted in this cut.)
+    /// A non-call reference: an HTML page using a CSS rule, for example.
     Imports,
     /// Subclass → superclass.
     Extends,
@@ -166,14 +166,16 @@ pub enum EdgeKind {
     Overrides,
 }
 
-/// A directed, confidence-scored relationship.
+/// A directed relationship between two symbols. There is no confidence score:
+/// an edge means the resolver is *certain* this is the target. Anything
+/// ambiguous — a name matching several candidates with no signal to pick
+/// between them — produces no edge at all rather than a guess. See
+/// `resolve.rs` for the refusal rules that keep this true.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub from: SymbolId,
     pub to: SymbolId,
     pub kind: EdgeKind,
-    /// 0.0..=1.0. Below ~0.5 means "best guess, name was ambiguous."
-    pub confidence: f32,
 }
 
 /// Serde helper: store `[u8; 32]` hashes as hex strings in JSON.

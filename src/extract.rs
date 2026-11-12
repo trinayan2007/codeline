@@ -30,8 +30,8 @@ pub struct RawRef {
     /// file's import module paths.
     pub lang: &'static str,
     /// True for `obj.name()`-style calls. The receiver is unknown, so import
-    /// facts (which bind bare names, not property accesses) must not apply,
-    /// and confidence is capped until receiver-type inference exists.
+    /// facts (which bind bare names, not property accesses) must not apply —
+    /// resolution needs receiver-type inference instead (see `resolve.rs`).
     pub method: bool,
     /// For method calls where the receiver is a simple name: `self`, `this`,
     /// `cls`, or a local variable. Lets resolution do receiver-type inference.
@@ -481,7 +481,7 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
 ///     apply to the same element at once).
 ///   - recognized event-handler attributes (`onclick="handleClick()"`, …) →
 ///     an ordinary `RawRef` call site, resolved through the exact same
-///     confidence ladder as any other call. This only catches the common
+///     resolution rules as any other call. This only catches the common
 ///     `name(...)` shape in the attribute text — it does not parse arbitrary
 ///     JS expressions, and inline `<script>` bodies and `<script src>` are
 ///     not followed at all (that's real sub-language embedding, out of

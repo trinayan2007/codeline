@@ -14,7 +14,6 @@ interface RichEdge {
   from: string;
   to: string;
   kind: string;
-  confidence: number;
 }
 
 interface GraphViewProps {
@@ -115,11 +114,13 @@ export const GraphView: React.FC<GraphViewProps> = ({ nodes, edges, activeSymbol
       const isCall = e.kind.toLowerCase() === 'calls';
       const isInherit = e.kind.toLowerCase() === 'extends' || e.kind.toLowerCase() === 'implements';
       const isOverride = e.kind.toLowerCase() === 'overrides';
-      
-      let color = 'rgba(255, 255, 255, 0.05)';
+
+      // Every edge here is certain — resolve.rs refuses anything ambiguous
+      // rather than emitting a low-confidence guess — so there's no
+      // reliability spectrum left to encode in color/width/label.
+      let color = 'rgba(255, 255, 255, 0.08)';
       let dashes = false;
-      if (isCall) color = `rgba(255, 255, 255, ${0.02 + e.confidence * 0.1})`; 
-      else if (isInherit) color = 'rgba(234, 179, 8, 0.3)'; // faint gold
+      if (isInherit) color = 'rgba(234, 179, 8, 0.3)'; // faint gold
       else if (isOverride) {
         color = 'rgba(234, 179, 8, 0.6)'; // bright gold
         dashes = true;
@@ -128,12 +129,12 @@ export const GraphView: React.FC<GraphViewProps> = ({ nodes, edges, activeSymbol
       return {
         from: e.from,
         to: e.to,
-        label: isCall ? `${(e.confidence * 100).toFixed(0)}%` : e.kind.toLowerCase(),
+        label: e.kind.toLowerCase(),
         font: { color: 'rgba(255,255,255,0.3)', size: 8, align: 'top', face: 'JetBrains Mono' },
         arrows: 'to',
         color: { color, highlight: '#ffffff', hover: 'rgba(255, 255, 255, 0.4)' },
         dashes,
-        width: isCall ? 0.5 + e.confidence * 0.5 : 0.5
+        width: isCall ? 0.75 : 0.5
       };
     });
 

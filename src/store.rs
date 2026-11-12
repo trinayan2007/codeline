@@ -18,7 +18,7 @@ use crate::lang;
 /// Bump whenever the shape of anything below changes — OR the id scheme, or
 /// resolution semantics: a warm-started stale graph would never self-heal
 /// because unchanged files skip re-extraction. Stale caches rebuild.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {

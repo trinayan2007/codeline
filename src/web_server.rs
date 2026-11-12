@@ -164,7 +164,6 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
                   "from": e.from.clone(),
                   "to": e.to.clone(),
                   "kind": format!("{:?}", e.kind),
-                  "confidence": e.confidence,
                 })
               }).collect();
 

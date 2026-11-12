@@ -26,7 +26,7 @@ fn write(root: &Path, rel: &str, content: &str) {
 }
 
 #[test]
-fn cross_file_import_resolves_with_high_confidence() {
+fn cross_file_import_resolves() {
     let root = fixture("xfile");
     write(&root, "a.py", "def helper():\n    return 1\n");
     write(
@@ -48,11 +48,6 @@ fn cross_file_import_resolves_with_high_confidence() {
         .find(|e| e.kind == EdgeKind::Calls)
         .expect("caller should have a CALLS edge");
     assert_eq!(call.to, helper);
-    assert!(
-        call.confidence >= 0.9,
-        "import-backed edge should be high confidence, got {}",
-        call.confidence
-    );
 
     // Blast radius must see it from the callee side.
     let impact = index.graph.impact(helper, 3);
@@ -182,7 +177,6 @@ fn typescript_relative_import_and_methods() {
         .find(|e| e.kind == EdgeKind::Calls)
         .expect("run() should call greet");
     assert_eq!(call.to, "src/lib/util.ts#fn:greet");
-    assert!(call.confidence >= 0.9);
 }
 
 #[test]
@@ -207,7 +201,6 @@ fn self_calls_resolve_to_own_class_not_decoys() {
         call.to, "svc.py#class:Service/method:step",
         "self.step() must hit the class's own method, not the decoy"
     );
-    assert!(call.confidence >= 0.95);
 }
 
 #[test]
@@ -235,7 +228,6 @@ fn constructor_bound_receiver_resolves_to_class_method() {
         save_call.to, "models.py#class:User/method:save",
         "u.save() must follow the constructor binding, not the decoy"
     );
-    assert!(save_call.confidence >= 0.8);
 }
 
 #[test]
@@ -251,10 +243,14 @@ fn inheritance_edges_and_dispatch_aware_impact() {
         "dog.py",
         "from animal import Animal\n\nclass Dog(Animal):\n    def speak(self):\n        return 'woof'\n",
     );
+    // `a: Animal` is a typed receiver — the call resolves with certainty to
+    // Animal's own method chain, not a guess between Animal.speak and
+    // Dog.speak (an untyped `a.speak()` would be genuinely ambiguous between
+    // the two and must refuse rather than pick one by tie-break).
     write(
         &root,
         "main.py",
-        "from animal import Animal\n\ndef narrate(a):\n    return a.speak()\n",
+        "from animal import Animal\n\ndef narrate(a: Animal):\n    return a.speak()\n",
     );
 
     let index = Index::build(&root).unwrap();
@@ -289,6 +285,28 @@ fn inheritance_edges_and_dispatch_aware_impact() {
 }
 
 #[test]
+fn untyped_ambiguous_method_name_refuses_rather_than_guesses() {
+    let root = fixture("ambiguous-method");
+    write(&root, "animal.py", "class Animal:\n    def speak(self):\n        return '...'\n");
+    write(
+        &root,
+        "dog.py",
+        "from animal import Animal\n\nclass Dog(Animal):\n    def speak(self):\n        return 'woof'\n",
+    );
+    // `a` has no type annotation — nothing says whether this is an Animal or
+    // a Dog, and both define `speak`. There must be no edge at all, not a
+    // tie-broken guess at one of them.
+    write(&root, "main.py", "def narrate(a):\n    return a.speak()\n");
+
+    let index = Index::build(&root).unwrap();
+    let edges = index.graph.out_edges("main.py#fn:narrate");
+    assert!(
+        edges.iter().all(|e| e.kind != EdgeKind::Calls),
+        "an untyped receiver with two same-named candidates must refuse, not guess"
+    );
+}
+
+#[test]
 fn typed_parameter_types_the_receiver() {
     let root = fixture("typedparam");
     write(
@@ -313,7 +331,6 @@ fn typed_parameter_types_the_receiver() {
         call.to, "models.py#class:User/method:save",
         "the parameter annotation must type the receiver"
     );
-    assert!(call.confidence >= 0.8);
 }
 
 #[test]
@@ -353,7 +370,6 @@ fn aliased_imports_resolve_to_the_original() {
     let edges = index.graph.out_edges("b.py#fn:caller");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("edge");
     assert_eq!(call.to, "a.py#fn:helper");
-    assert!(call.confidence >= 0.9);
 }
 
 #[test]
@@ -394,7 +410,6 @@ fn barrel_reexports_are_followed() {
         call.to, "lib/util.ts#fn:greet",
         "the barrel index.ts must be chased to the real definition"
     );
-    assert!(call.confidence >= 0.8);
 }
 
 #[test]
@@ -414,7 +429,6 @@ fn rust_impl_methods_nest_and_self_calls_resolve() {
     let edges = index.graph.out_edges("t.rs#impl:Foo/method:go");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("self call edge");
     assert_eq!(call.to, "t.rs#impl:Foo/method:step");
-    assert!(call.confidence >= 0.9);
 }
 
 #[test]
@@ -448,13 +462,11 @@ fn go_methods_nest_under_receiver_and_package_calls_resolve() {
     let edges = index.graph.out_edges("srv.go#struct:Server/method:Start");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("s.step() edge");
     assert_eq!(call.to, "srv.go#struct:Server/method:step");
-    assert!(call.confidence >= 0.8);
 
     // util.Helper(): package-qualified call through the import.
     let edges = index.graph.out_edges("main.go#fn:run");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("util.Helper() edge");
     assert_eq!(call.to, "util/helper.go#fn:Helper");
-    assert!(call.confidence >= 0.8);
 }
 
 #[test]
@@ -477,13 +489,11 @@ fn java_typed_fields_and_implicit_this_resolve() {
     let edges = index.graph.out_edges("Service.java#class:Service/method:go");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("repo.find() edge");
     assert_eq!(call.to, "UserRepo.java#class:UserRepo/method:find");
-    assert!(call.confidence >= 0.8);
 
     // Implicit this: helper() calls go() with no receiver written.
     let edges = index.graph.out_edges("Service.java#class:Service/method:helper");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).expect("implicit-this edge");
     assert_eq!(call.to, "Service.java#class:Service/method:go");
-    assert!(call.confidence >= 0.9);
 }
 
 #[test]
@@ -594,8 +604,8 @@ fn html_is_one_page_node_linked_to_its_css_and_js() {
         "page must link to the #header rule it uses"
     );
 
-    // The inline onclick handler resolves as a real, confidence-scored call —
-    // same machinery as any other call in the codebase.
+    // The inline onclick handler resolves as a real call — same machinery as
+    // any other call in the codebase.
     assert!(
         out.iter().any(|e| e.kind == EdgeKind::Calls && e.to == "app.js#fn:handleClick"),
         "onclick=\"handleClick()\" must resolve to the real JS function"
