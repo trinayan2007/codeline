@@ -4,6 +4,8 @@ interface RichSymbol {
   id: string;
   name: string;
   kind: string;
+  parent?: string | null;
+  line?: number;
 }
 
 interface FileTreeProps {
@@ -11,6 +13,99 @@ interface FileTreeProps {
   activeSymbol: string | null;
   onSelectSymbol: (symbolId: string) => void;
 }
+
+// Build a parent -> children map for one file's flat symbol list, so
+// class/impl containers can render their methods nested underneath
+// instead of as one flat list (what the index actually models via
+// CONTAINS edges).
+function buildTree(symbols: RichSymbol[]) {
+  const byParent: Record<string, RichSymbol[]> = {};
+  for (const sym of symbols) {
+    const key = sym.parent || '__root__';
+    (byParent[key] ||= []).push(sym);
+  }
+  for (const key of Object.keys(byParent)) {
+    byParent[key].sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+  }
+  return byParent;
+}
+
+const SymbolNode: React.FC<{
+  sym: RichSymbol;
+  byParent: Record<string, RichSymbol[]>;
+  depth: number;
+  activeSymbol: string | null;
+  onSelectSymbol: (symbolId: string) => void;
+}> = ({ sym, byParent, depth, activeSymbol, onSelectSymbol }) => {
+  const children = byParent[sym.id] || [];
+  const [expanded, setExpanded] = useState(true);
+  const isActive = activeSymbol === sym.id;
+  const hasChildren = children.length > 0;
+
+  return (
+    <div>
+      <div
+        className={`hud-tree-row ${isActive ? 'active' : ''}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectSymbol(sym.id);
+        }}
+        style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', paddingLeft: `${depth * 16}px` }}
+      >
+        {hasChildren ? (
+          <span
+            onClick={(e) => { e.stopPropagation(); setExpanded(v => !v); }}
+            style={{ color: 'var(--quantum-gold)', fontSize: '0.6rem', letterSpacing: '1px', width: '14px', cursor: 'pointer' }}
+          >
+            {expanded ? '[-]' : '[+]'}
+          </span>
+        ) : (
+          <span style={{ width: 14 }} />
+        )}
+        <span style={{
+          fontSize: '0.55rem',
+          color: isActive ? 'var(--quantum-gold)' : 'var(--quantum-dim)',
+          letterSpacing: '2px',
+          textTransform: 'uppercase',
+          width: '34px',
+          flexShrink: 0
+        }}>
+          {sym.kind.substring(0, 3)}
+        </span>
+        <span style={{
+          fontFamily: 'var(--font-mono)',
+          fontSize: '0.7rem',
+          color: isActive ? 'var(--quantum-white)' : 'var(--text-secondary)',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap'
+        }}>
+          {sym.name}
+        </span>
+        {hasChildren && (
+          <span style={{ fontSize: '0.55rem', color: 'var(--quantum-dim)', marginLeft: 'auto', flexShrink: 0 }}>
+            [ {children.length} ]
+          </span>
+        )}
+      </div>
+
+      {hasChildren && expanded && (
+        <div>
+          {children.map(child => (
+            <SymbolNode
+              key={child.id}
+              sym={child}
+              byParent={byParent}
+              depth={depth + 1}
+              activeSymbol={activeSymbol}
+              onSelectSymbol={onSelectSymbol}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const FileTree: React.FC<FileTreeProps> = ({ files, activeSymbol, onSelectSymbol }) => {
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
@@ -34,10 +129,12 @@ export const FileTree: React.FC<FileTreeProps> = ({ files, activeSymbol, onSelec
         fileList.map((file) => {
           const symbols = files[file] || [];
           const isExpanded = expandedFiles[file] || false;
-          
+          const byParent = buildTree(symbols);
+          const roots = (byParent['__root__'] || []).slice().sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+
           return (
             <div key={file} style={{ borderBottom: '1px solid var(--quantum-faint)', paddingBottom: '6px', marginBottom: '2px' }}>
-              <div 
+              <div
                 className="hud-tree-row"
                 onClick={() => toggleExpand(file)}
                 style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontWeight: 300, cursor: 'pointer' }}
@@ -58,39 +155,19 @@ export const FileTree: React.FC<FileTreeProps> = ({ files, activeSymbol, onSelec
                   </span>
                 )}
               </div>
-              
-              {isExpanded && symbols.length > 0 && (
-                <div className="hud-tree-node" style={{ paddingLeft: '28px', marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  {symbols.map((sym) => {
-                    const isActive = activeSymbol === sym.id;
-                    return (
-                      <div
-                        key={sym.id}
-                        className={`hud-tree-row ${isActive ? 'active' : ''}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectSymbol(sym.id);
-                        }}
-                        style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
-                      >
-                        <span style={{ 
-                          fontSize: '0.55rem', 
-                          color: isActive ? 'var(--quantum-gold)' : 'var(--quantum-dim)', 
-                          letterSpacing: '2px',
-                          textTransform: 'uppercase'
-                        }}>
-                          {sym.kind.substring(0, 3)}
-                        </span>
-                        <span style={{ 
-                          fontFamily: 'var(--font-mono)', 
-                          fontSize: '0.7rem',
-                          color: isActive ? 'var(--quantum-white)' : 'var(--text-secondary)'
-                        }}>
-                          {sym.name}
-                        </span>
-                      </div>
-                    );
-                  })}
+
+              {isExpanded && roots.length > 0 && (
+                <div className="hud-tree-node" style={{ paddingLeft: '20px', marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  {roots.map((sym) => (
+                    <SymbolNode
+                      key={sym.id}
+                      sym={sym}
+                      byParent={byParent}
+                      depth={0}
+                      activeSymbol={activeSymbol}
+                      onSelectSymbol={onSelectSymbol}
+                    />
+                  ))}
                 </div>
               )}
             </div>

@@ -13,6 +13,8 @@ interface RichSymbol {
   name: string;
   kind: string;
   file: string;
+  parent?: string | null;
+  line?: number;
 }
 
 interface RichEdge {
@@ -556,11 +558,11 @@ export const App: React.FC = () => {
 
           {activeHudTab === 'telemetry' && (
             <div className="hud-panel-body">
-              <TelemetryPanel 
-                totalSymbols={nodes.length} 
-                totalEdges={edges.length} 
-                undoAvailable={undoAvailable} 
-                onRefresh={loadDashboardState} 
+              <TelemetryPanel
+                nodes={nodes}
+                edges={edges}
+                undoAvailable={undoAvailable}
+                onRefresh={loadDashboardState}
               />
             </div>
           )}
