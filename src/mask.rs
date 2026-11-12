@@ -37,6 +37,29 @@ use crate::pipeline::Index;
 use crate::search::SearchIndex;
 use crate::types::{EdgeKind, Node};
 
+/// Reject an edit before it touches disk if the resulting file wouldn't parse
+/// cleanly. Tree-sitter always produces a tree — error nodes and all — so
+/// `has_error()` is a cheap, reliable "did this edit break the syntax" check.
+/// A write-through editing surface earns its CAS/undo guarantees by catching
+/// this *before* committing, not by reporting the damage after the fact.
+fn check_syntax(file: &str, bytes: &[u8]) -> Result<()> {
+    let Some(lang) = crate::lang::detect(Path::new(file)) else {
+        return Ok(()); // unrecognized extension — nothing to validate against
+    };
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow!("edit produces invalid UTF-8 in `{file}` — nothing was written"))?;
+    let Some(tree) = crate::parse::parse(lang, source) else {
+        return Ok(()); // parser init failure, not a syntax issue — don't block on it
+    };
+    if tree.root_node().has_error() {
+        bail!(
+            "edit introduces a syntax error in `{file}` — nothing was written; \
+             fix the code and try again (use read to see the current body)"
+        );
+    }
+    Ok(())
+}
+
 /// Call sites at or above this confidence get rewritten by `rename`; the rest
 /// are reported for review instead of touched.
 const RENAME_CONFIDENCE: f32 = 0.8;
@@ -342,8 +365,10 @@ impl Mask {
             bail!("index out of sync with disk for `{file}` — run refresh and retry");
         }
 
-        self.begin_undo(&[file.clone()])?;
         bytes.splice(start..end, new_code.bytes());
+        check_syntax(&file, &bytes)?;
+
+        self.begin_undo(&[file.clone()])?;
         self.write_atomic(&file, &bytes)?;
         self.index.update(&self.root, &[file.clone()], &[])?;
         self.persist();
@@ -375,8 +400,10 @@ impl Mask {
         insert.push_str(code.trim_end());
         insert.push('\n');
 
-        self.begin_undo_raw(vec![(file.to_string(), existing)])?;
         bytes.splice(insert_at..insert_at, insert.bytes());
+        check_syntax(file, &bytes)?;
+
+        self.begin_undo_raw(vec![(file.to_string(), existing)])?;
         self.write_atomic(file, &bytes)?;
         self.index.update(&self.root, &[file.to_string()], &[])?;
         self.persist();
@@ -424,8 +451,10 @@ impl Mask {
         if bytes.get(end) == Some(&b'\n') {
             end += 1;
         }
-        self.begin_undo(&[file.clone()])?;
         bytes.splice(start..end, std::iter::empty());
+        check_syntax(&file, &bytes)?;
+
+        self.begin_undo(&[file.clone()])?;
         self.write_atomic(&file, &bytes)?;
         self.index.update(&self.root, &[file.clone()], &[])?;
         self.persist();
@@ -498,20 +527,30 @@ impl Mask {
         sites.sort();
         sites.dedup();
 
-        // Apply per file, splicing bottom-up so offsets stay valid.
+        // Apply per file, splicing bottom-up so offsets stay valid. Compute and
+        // validate every file's new content before writing any of them — a
+        // multi-file rename should not leave some files rewritten and others
+        // untouched just because the last file happened to break syntax.
         let mut by_file: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
         for (f, b) in &sites {
             by_file.entry(f.clone()).or_default().push(*b);
         }
         let files: Vec<String> = by_file.keys().cloned().collect();
-        self.begin_undo(&files)?;
+
+        let mut new_contents: Vec<(String, Vec<u8>)> = Vec::new();
         for (file, mut offs) in by_file {
             let mut bytes = self.read_file(&file)?;
             offs.sort_unstable_by(|a, b| b.cmp(a));
             for off in offs {
                 bytes.splice(off..off + old_name.len(), new_name.bytes());
             }
-            self.write_atomic(&file, &bytes)?;
+            check_syntax(&file, &bytes)?;
+            new_contents.push((file, bytes));
+        }
+
+        self.begin_undo(&files)?;
+        for (file, bytes) in &new_contents {
+            self.write_atomic(file, bytes)?;
         }
         self.index.update(&self.root, &files, &[])?;
         self.persist();

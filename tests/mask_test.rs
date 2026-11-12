@@ -212,6 +212,30 @@ fn warm_start_loads_snapshot_and_stays_correct() {
 }
 
 #[test]
+fn replace_body_rejects_syntax_errors_before_writing() {
+    let root = fixture("syntax-guard");
+    two_file_repo(&root);
+    let mut mask = Mask::open(&root).unwrap();
+
+    let view = mask.read("a.py#fn:helper").unwrap();
+    let before = fs::read(root.join("a.py")).unwrap();
+
+    // Unbalanced parenthesis — tree-sitter will mark this with an ERROR node.
+    let err = mask
+        .replace_body("a.py#fn:helper", "def helper():\n    return (1", &view.content_hash)
+        .expect_err("a syntactically broken edit must be rejected");
+    assert!(
+        err.to_string().contains("syntax error"),
+        "error should explain why: {err}"
+    );
+
+    // Nothing should have been written, and there's nothing to undo.
+    let after = fs::read(root.join("a.py")).unwrap();
+    assert_eq!(before, after, "file must be untouched when the edit is rejected");
+    assert!(!mask.undo_available(), "a rejected edit must not open an undo transaction");
+}
+
+#[test]
 fn renaming_inside_replace_body_is_detected_and_warned() {
     let root = fixture("sneaky");
     two_file_repo(&root);
