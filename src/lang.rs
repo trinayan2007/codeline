@@ -1,0 +1,116 @@
+//! Language registry: extension → grammar + tags query.
+//!
+//! Adding a language is two steps:
+//!   1. drop a `queries/<lang>.scm` tags file next to the others,
+//!   2. add a `Lang` entry below with its extensions and grammar constructor.
+//!
+//! The tags query uses these capture conventions (see the `.scm` files):
+//!   * `@name`            — the identifier of the definition or call.
+//!   * `@def.<kind>`      — a definition node; `<kind>` maps via `SymbolKind::from_capture`.
+//!   * `@ref.call`        — a call site (callee identifier is the `@name` in the match).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use once_cell::sync::OnceCell;
+use tree_sitter::{Language, Query};
+
+/// A supported language and everything needed to index it.
+pub struct Lang {
+    pub name: &'static str,
+    /// Extensions (without the dot) that map to this language.
+    pub extensions: &'static [&'static str],
+    /// Grammar constructor.
+    language: fn() -> Language,
+    /// Source of the tags query (embedded at compile time).
+    query_src: &'static str,
+    /// Lazily-compiled, cached query. Compiling a Query is expensive; we do it
+    /// once per language for the whole process.
+    compiled: OnceCell<Arc<Query>>,
+}
+
+impl Lang {
+    pub fn language(&self) -> Language {
+        (self.language)()
+    }
+
+    /// The compiled tags query, built on first use and cached thereafter.
+    pub fn tags_query(&self) -> Arc<Query> {
+        self.compiled
+            .get_or_init(|| {
+                let q = Query::new(&self.language(), self.query_src)
+                    .unwrap_or_else(|e| panic!("bad tags query for {}: {e:?}", self.name));
+                Arc::new(q)
+            })
+            .clone()
+    }
+}
+
+/// The registry. Order does not matter; lookup is by extension.
+///
+/// Owned array (not `&[Lang]`): a static may *contain* interior mutability
+/// (the `OnceCell`s), but a static reference may not *borrow* a temporary that
+/// has it (E0492).
+static REGISTRY: [Lang; 6] = [
+    Lang {
+        name: "python",
+        extensions: &["py", "pyi"],
+        language: tree_sitter_python::language,
+        query_src: include_str!("../queries/python.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "javascript",
+        extensions: &["js", "jsx", "mjs", "cjs"],
+        language: tree_sitter_javascript::language,
+        query_src: include_str!("../queries/javascript.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "typescript",
+        extensions: &["ts", "tsx", "mts", "cts"],
+        language: tree_sitter_typescript::language_typescript,
+        query_src: include_str!("../queries/typescript.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "rust",
+        extensions: &["rs"],
+        language: tree_sitter_rust::language,
+        query_src: include_str!("../queries/rust.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "go",
+        extensions: &["go"],
+        language: tree_sitter_go::language,
+        query_src: include_str!("../queries/go.scm"),
+        compiled: OnceCell::new(),
+    },
+    Lang {
+        name: "java",
+        extensions: &["java"],
+        language: tree_sitter_java::language,
+        query_src: include_str!("../queries/java.scm"),
+        compiled: OnceCell::new(),
+    },
+];
+
+/// Detect the language of a path by its extension. `None` = not indexable.
+pub fn detect(path: &Path) -> Option<&'static Lang> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    REGISTRY
+        .iter()
+        .find(|l| l.extensions.iter().any(|e| *e == ext))
+}
+
+/// Every extension the registry knows about — used to pre-filter the walk.
+pub fn known_extensions() -> impl Iterator<Item = &'static str> {
+    REGISTRY.iter().flat_map(|l| l.extensions.iter().copied())
+}
+
+/// Look a language up by its registry name — used when loading a persisted
+/// snapshot to re-intern `lang` strings back to `&'static str`.
+pub fn by_name(name: &str) -> Option<&'static Lang> {
+    REGISTRY.iter().find(|l| l.name == name)
+}
