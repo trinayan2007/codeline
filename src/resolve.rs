@@ -187,7 +187,7 @@ impl<'a, 'g> Ctx<'a, 'g> {
             .candidates(target)
             .iter()
             .copied()
-            .filter(|n| files.contains(&n.file.as_str()))
+            .filter(|n| files.contains(&n.file.as_str()) && n.kind.is_callable())
             .collect();
         let top: Vec<&Node> = direct
             .iter()
@@ -428,6 +428,46 @@ pub fn resolve_calls(
     edges
 }
 
+/// HTML pages → the CSS rules they actually use, by `class`/`id` name. Not a
+/// call — several rules legitimately apply to one page at once (that's the
+/// whole point of a cascade), so every matching `Rule` is linked, each at
+/// full confidence (an exact selector-name match is not a guess the way an
+/// ambiguous function name is).
+pub fn resolve_style_refs(
+    table: &SymbolTable,
+    file_style_refs: &HashMap<String, Vec<String>>,
+    files: impl IntoIterator<Item = String>,
+) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    let mut pages: Vec<String> = files.into_iter().collect();
+    pages.sort();
+    for file in pages {
+        let Some(style_refs) = file_style_refs.get(&file) else { continue };
+        let Some(page) = table.file_nodes(&file).iter().find(|n| n.kind == SymbolKind::Module)
+        else {
+            continue;
+        };
+        for name in style_refs {
+            let mut rules: Vec<&Node> = table
+                .candidates(name)
+                .iter()
+                .copied()
+                .filter(|n| n.kind == SymbolKind::Rule)
+                .collect();
+            rules.sort_by(|a, b| a.id.cmp(&b.id));
+            for rule in rules {
+                edges.push(Edge {
+                    from: page.id.clone(),
+                    to: rule.id.clone(),
+                    kind: EdgeKind::Imports,
+                    confidence: 1.0,
+                });
+            }
+        }
+    }
+    edges
+}
+
 /// Resolve a single call site → `(enclosing symbol, target, confidence)`.
 /// Exposed so the write layer (rename) can ask per-site questions.
 pub fn resolve_ref(
@@ -561,6 +601,16 @@ fn enclosing<'a>(nodes: &[&'a Node], byte: usize) -> Option<&'a Node> {
 // Shared name-tier picker
 // ---------------------------------------------------------------------------
 
+/// Are these two languages allowed to call into each other? Exact match
+/// always is; otherwise only the JS-family group, which genuinely interop in
+/// real repos (a `.js` file importing a `.ts` module and vice versa, JSX
+/// event handlers calling into plain JS). Everything else — C, Python, Rust,
+/// Go, Java, CSS — only ever resolves against its own language.
+fn same_lang_family(a: &str, b: &str) -> bool {
+    const JS_FAMILY: &[&str] = &["javascript", "typescript", "tsx", "html"];
+    a == b || (JS_FAMILY.contains(&a) && JS_FAMILY.contains(&b))
+}
+
 /// Choose the best target from `candidates` for `target_name` used in
 /// `from_file`. See the confidence ladder at the top of this module.
 fn pick(
@@ -571,6 +621,18 @@ fn pick(
     lang: &str,
     import: Option<&Import>,
 ) -> Option<(SymbolId, f32)> {
+    // Never let a name collision cross a language boundary: a CSS rule or a
+    // C union sharing a name with some unrelated function is not a call
+    // target, and a C function must never resolve to a same-named Python
+    // function just because both exist somewhere in the repo. JS/TS/TSX/HTML
+    // are one family because they routinely call into each other for real.
+    let candidates: Vec<&Node> = candidates
+        .iter()
+        .copied()
+        .filter(|n| n.kind.is_callable() && same_lang_family(n.lang, lang))
+        .collect();
+    let candidates = candidates.as_slice();
+
     let local: Vec<&Node> = candidates
         .iter()
         .copied()

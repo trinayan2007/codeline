@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tree_sitter::{Query, QueryCursor, QueryMatch, QueryPredicateArg};
+use tree_sitter::{Node as TsNode, Query, QueryCursor, QueryMatch, QueryPredicateArg};
 
 use crate::hashing;
 use crate::identity::{self, Segment};
@@ -89,6 +89,9 @@ pub struct FileArtifacts {
     pub heritage: Vec<Heritage>,
     pub bindings: Vec<Binding>,
     pub reexports: Vec<Reexport>,
+    /// HTML only: every `class`/`id` token the page references, resolved
+    /// against CSS `Rule` nodes repo-wide by `resolve::resolve_style_refs`.
+    pub style_refs: Vec<String>,
 }
 
 impl FileArtifacts {
@@ -101,6 +104,7 @@ impl FileArtifacts {
             heritage: Vec::new(),
             bindings: Vec::new(),
             reexports: Vec::new(),
+            style_refs: Vec::new(),
         }
     }
 }
@@ -120,6 +124,14 @@ struct RawDef {
 }
 
 pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
+    // HTML doesn't fit the "definitions + scope nesting" model at all — a page
+    // isn't a bag of named functions, it's one document. Give it its own path
+    // entirely rather than forcing the generic tags-query machinery to pretend
+    // otherwise (see `extract_html`).
+    if lang.name == "html" {
+        return extract_html(file, lang, source);
+    }
+
     let tree = match parse::parse(lang, source) {
         Some(t) => t,
         None => return FileArtifacts::empty(),
@@ -359,6 +371,7 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
             heritage,
             bindings,
             reexports,
+            style_refs: Vec::new(),
         };
     }
 
@@ -456,7 +469,158 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         }
     }
 
-    FileArtifacts { nodes, contains, refs, imports, heritage, bindings, reexports }
+    FileArtifacts { nodes, contains, refs, imports, heritage, bindings, reexports, style_refs: Vec::new() }
+}
+
+/// HTML's whole model: one node for the page (it's a document, not a bag of
+/// functions), plus two kinds of *real* cross-language edges gathered by
+/// walking every attribute once:
+///   - `class="x y"` / `id="z"` → style references, resolved against CSS
+///     `Rule` nodes repo-wide by `resolve::resolve_style_refs` (every match
+///     kept, since unlike a function call, several CSS rules legitimately
+///     apply to the same element at once).
+///   - recognized event-handler attributes (`onclick="handleClick()"`, …) →
+///     an ordinary `RawRef` call site, resolved through the exact same
+///     confidence ladder as any other call. This only catches the common
+///     `name(...)` shape in the attribute text — it does not parse arbitrary
+///     JS expressions, and inline `<script>` bodies and `<script src>` are
+///     not followed at all (that's real sub-language embedding, out of
+///     scope for this pass).
+fn extract_html(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
+    let tree = match parse::parse(lang, source) {
+        Some(t) => t,
+        None => return FileArtifacts::empty(),
+    };
+    let src = source.as_bytes();
+    let root = tree.root_node();
+
+    let page_name = std::path::Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file)
+        .to_string();
+    let scope = vec![Segment { kind: SymbolKind::Module, name: page_name.clone() }];
+    let id = identity::make_id(file, &scope);
+    let body = source.to_string();
+    let content_hash = hashing::hash_bytes(body.as_bytes());
+    let page_node = Node {
+        id: id.clone(),
+        kind: SymbolKind::Module,
+        name: page_name,
+        file: file.to_string(),
+        span: Span {
+            start_byte: root.start_byte(),
+            end_byte: root.end_byte(),
+            start_line: root.start_position().row as u32,
+            end_line: root.end_position().row as u32,
+        },
+        signature: first_line(&body),
+        body,
+        content_hash,
+        lang: lang.name,
+    };
+
+    let mut style_refs = Vec::new();
+    let mut refs = Vec::new();
+    walk_html_attrs(root, src, file, lang.name, &mut style_refs, &mut refs);
+    style_refs.sort();
+    style_refs.dedup();
+
+    FileArtifacts {
+        nodes: vec![page_node],
+        contains: Vec::new(),
+        refs,
+        imports: Vec::new(),
+        heritage: Vec::new(),
+        bindings: Vec::new(),
+        reexports: Vec::new(),
+        style_refs,
+    }
+}
+
+/// Inline event-handler attributes whose value is treated as a JS call.
+const HTML_EVENT_ATTRS: &[&str] = &[
+    "onclick", "ondblclick", "onchange", "oninput", "onsubmit", "onload",
+    "onkeydown", "onkeyup", "onkeypress", "onmouseover", "onmouseout",
+    "onmouseenter", "onmouseleave", "onfocus", "onblur",
+];
+
+/// Walk every `attribute` node in the tree once (no tags-query here — HTML
+/// attribute matching needs the *name* of the attribute to decide what the
+/// *value* means, which only a predicate could express awkwardly, and the
+/// value then needs light parsing, not just a capture).
+fn walk_html_attrs(
+    node: TsNode,
+    src: &[u8],
+    file: &str,
+    lang_name: &'static str,
+    style_refs: &mut Vec<String>,
+    refs: &mut Vec<RawRef>,
+) {
+    if node.kind() == "attribute" {
+        let mut attr_name: Option<&str> = None;
+        let mut attr_value: Option<(&str, usize)> = None;
+        for i in 0..node.child_count() {
+            let Some(child) = node.child(i) else { continue };
+            match child.kind() {
+                "attribute_name" => attr_name = child.utf8_text(src).ok(),
+                "attribute_value" => {
+                    attr_value = child.utf8_text(src).ok().map(|t| (t, child.start_byte()))
+                }
+                "quoted_attribute_value" => {
+                    for j in 0..child.named_child_count() {
+                        if let Some(inner) = child.named_child(j) {
+                            if inner.kind() == "attribute_value" {
+                                attr_value = inner.utf8_text(src).ok().map(|t| (t, inner.start_byte()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(name), Some((value, value_byte))) = (attr_name, attr_value) {
+            match name {
+                "class" => style_refs.extend(value.split_whitespace().map(str::to_string)),
+                "id" => style_refs.push(value.to_string()),
+                _ if HTML_EVENT_ATTRS.contains(&name) => {
+                    if let Some(call_name) = leading_call_identifier(value) {
+                        refs.push(RawRef {
+                            name: call_name,
+                            site_byte: value_byte,
+                            file: file.to_string(),
+                            lang: lang_name,
+                            method: false,
+                            receiver: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut child = node.walk();
+    for c in node.children(&mut child) {
+        walk_html_attrs(c, src, file, lang_name, style_refs, refs);
+    }
+}
+
+/// Pull `handleClick` out of `"handleClick()"`, `"return handleClick()"`, or
+/// `"javascript:handleClick()"` — the common shapes inline handlers use.
+/// Anything fancier (arrow functions, multiple statements) is beyond "light
+/// parsing of an attribute string" and is deliberately left unresolved rather
+/// than guessed at.
+fn leading_call_identifier(attr_value: &str) -> Option<String> {
+    let s = attr_value
+        .trim()
+        .trim_start_matches("javascript:")
+        .trim_start_matches("return ")
+        .trim_start();
+    let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    if end == 0 || s[end..].trim_start().as_bytes().first() != Some(&b'(') {
+        return None;
+    }
+    Some(s[..end].to_string())
 }
 
 /// Evaluate a match's `#eq?`/`#not-eq?` text predicates (the only ones any

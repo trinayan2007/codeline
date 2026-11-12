@@ -567,19 +567,101 @@ fn css_rules_are_extracted_by_selector() {
 }
 
 #[test]
-fn html_elements_with_id_are_extracted_but_class_is_ignored() {
+fn html_is_one_page_node_linked_to_its_css_and_js() {
     let root = fixture("html-basic");
     write(
         &root,
         "index.html",
-        "<html>\n  <body>\n    <div id=\"header\" class=\"nav\">hi</div>\n    <section id=\"main\"></section>\n  </body>\n</html>\n",
+        "<html>\n  <body>\n    <div class=\"nav\" id=\"header\">\n      <button onclick=\"handleClick()\">Go</button>\n    </div>\n  </body>\n</html>\n",
+    );
+    write(&root, "styles.css", ".nav {\n    color: red;\n}\n\n#header {\n    height: 40px;\n}\n");
+    write(&root, "app.js", "function handleClick() {\n    return 1;\n}\n");
+
+    let index = Index::build(&root).unwrap();
+
+    // One node for the whole page — not one per element.
+    let page = index.graph.node("index.html#mod:index").expect("page node must exist");
+    assert_eq!(index.graph.nodes().filter(|n| n.file == "index.html").count(), 1);
+
+    // The page references both the class and the id selector used in it.
+    let out = index.graph.out_edges(&page.id);
+    assert!(
+        out.iter().any(|e| e.kind == EdgeKind::Imports && e.to == "styles.css#rule:nav"),
+        "page must link to the .nav rule it uses"
+    );
+    assert!(
+        out.iter().any(|e| e.kind == EdgeKind::Imports && e.to == "styles.css#rule:header"),
+        "page must link to the #header rule it uses"
+    );
+
+    // The inline onclick handler resolves as a real, confidence-scored call —
+    // same machinery as any other call in the codebase.
+    assert!(
+        out.iter().any(|e| e.kind == EdgeKind::Calls && e.to == "app.js#fn:handleClick"),
+        "onclick=\"handleClick()\" must resolve to the real JS function"
+    );
+}
+
+#[test]
+fn html_style_links_update_incrementally_when_css_changes() {
+    let root = fixture("html-incremental");
+    write(&root, "index.html", "<div class=\"btn\">Go</div>\n");
+    write(&root, "styles.css", "body {\n    margin: 0;\n}\n");
+
+    let mut index = Index::build(&root).unwrap();
+    let page = "index.html#mod:index";
+    assert!(
+        index.graph.out_edges(page).iter().all(|e| e.to != "styles.css#rule:btn"),
+        ".btn doesn't exist yet — no edge should exist"
+    );
+
+    // The rule shows up later — a realistic edit order (markup before CSS).
+    write(&root, "styles.css", "body {\n    margin: 0;\n}\n\n.btn {\n    color: green;\n}\n");
+    index.update(&root, &["styles.css".to_string()], &[]).unwrap();
+
+    assert!(
+        index
+            .graph
+            .out_edges(page)
+            .iter()
+            .any(|e| e.kind == EdgeKind::Imports && e.to == "styles.css#rule:btn"),
+        "adding the .btn rule must re-link the page that already referenced it"
+    );
+
+    // And removing it again must drop the edge, not leave it dangling.
+    write(&root, "styles.css", "body {\n    margin: 0;\n}\n");
+    index.update(&root, &["styles.css".to_string()], &[]).unwrap();
+    assert!(
+        index.graph.out_edges(page).iter().all(|e| e.to != "styles.css#rule:btn"),
+        "removing the rule must drop the stale edge"
+    );
+}
+
+#[test]
+fn css_rule_names_never_leak_into_unrelated_code_calls() {
+    // A C function and a CSS rule can legally share a name — they must never
+    // resolve to each other just because both exist somewhere in the repo.
+    let root = fixture("no-cross-lang-leak");
+    write(&root, "styles.css", ".submit {\n    color: blue;\n}\n");
+    write(
+        &root,
+        "main.c",
+        "int submit(int x) {\n    return x;\n}\n\nint run(void) {\n    return submit(1);\n}\n",
     );
 
     let index = Index::build(&root).unwrap();
-    assert!(index.graph.node("index.html#el:header").is_some());
-    assert!(index.graph.node("index.html#el:main").is_some());
-    // "nav" is a class, not an id — must NOT be picked up by the #eq? guard.
-    assert!(index.graph.node("index.html#el:nav").is_none());
+    let hits = index.graph.impact("main.c#fn:submit", 2);
+    assert!(
+        hits.iter().any(|h| h.id == "main.c#fn:run"),
+        "the real same-language caller must still resolve"
+    );
+    assert!(
+        index
+            .graph
+            .edges()
+            .all(|e| !(e.kind == EdgeKind::Calls && e.to == "styles.css#rule:submit")),
+        "a CSS rule must never be treated as a call target"
+    );
 }
 
 #[test]

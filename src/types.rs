@@ -33,8 +33,6 @@ pub enum SymbolKind {
     File,
     /// A C/C++ `union`. Not a container — unions don't nest methods.
     Union,
-    /// An HTML element identified by its `id` attribute.
-    Element,
     /// A CSS rule, named after its first class/id selector.
     Rule,
 }
@@ -54,6 +52,15 @@ impl SymbolKind {
         )
     }
 
+    /// Can a plain by-name call site ever target this kind? CSS rules and C
+    /// unions can share a name with a function somewhere else in a totally
+    /// unrelated language in the same repo (`.btn` the CSS rule vs. `btn()`
+    /// the C function) — without this, resolution would treat the whole repo
+    /// as one global namespace instead of one per language.
+    pub fn is_callable(self) -> bool {
+        !matches!(self, SymbolKind::Rule | SymbolKind::Union)
+    }
+
     /// Short, stable tag used inside a `SymbolId`. Changing these strings
     /// changes every id, so treat them as a wire format.
     pub fn tag(self) -> &'static str {
@@ -71,7 +78,6 @@ impl SymbolKind {
             SymbolKind::Impl => "impl",
             SymbolKind::File => "file",
             SymbolKind::Union => "union",
-            SymbolKind::Element => "el",
             SymbolKind::Rule => "rule",
         }
     }
@@ -91,7 +97,6 @@ impl SymbolKind {
             "type" => SymbolKind::TypeAlias,
             "impl" => SymbolKind::Impl,
             "union" => SymbolKind::Union,
-            "element" => SymbolKind::Element,
             "rule" => SymbolKind::Rule,
             _ => return None,
         })

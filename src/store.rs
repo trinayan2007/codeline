@@ -18,7 +18,7 @@ use crate::lang;
 /// Bump whenever the shape of anything below changes — OR the id scheme, or
 /// resolution semantics: a warm-started stale graph would never self-heal
 /// because unchanged files skip re-extraction. Stale caches rebuild.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
@@ -32,6 +32,8 @@ pub struct Snapshot {
     pub heritage: Vec<(String, Vec<HeritageDto>)>,
     pub bindings: Vec<(String, Vec<BindingDto>)>,
     pub reexports: Vec<(String, Vec<ReexportDto>)>,
+    /// HTML only: class/id names referenced, keyed by file.
+    pub style_refs: Vec<(String, Vec<String>)>,
 }
 
 /// `Node` with `lang` as an owned string (the live type interns `&'static str`).

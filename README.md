@@ -18,7 +18,8 @@ extract → resolve → graph). The write layer and MCP server sit on top of it 
 | Go: methods nested under receiver types, package-qualified call resolution | ✅ |
 | Java: implicit-`this` calls, typed fields (bare access), package imports | ✅ |
 | TSX uses the real JSX grammar (not plain TypeScript) — markup isn't a syntax error | ✅ |
-| HTML/CSS: landmark-level symbols (`id` elements, selector rules) — no call graph, by design | ✅ |
+| HTML is one node per page (not per element), linked to the CSS rules it references (`class`/`id`) and the JS it calls (inline event handlers) — real cross-language edges, not guesses | ✅ |
+| Per-language namespaces: name resolution never crosses an unrelated language boundary (a CSS rule and a C function can share a name safely) | ✅ |
 | Symbol extraction + **stable identity** | ✅ |
 | CONTAINS + confidence-scored CALLS edges | ✅ |
 | Import-aware resolution (module path → file; external → no fake edges) | ✅ |

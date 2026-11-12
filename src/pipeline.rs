@@ -58,6 +58,8 @@ pub struct Index {
     file_heritage: HashMap<String, Vec<Heritage>>,
     file_bindings: HashMap<String, Vec<Binding>>,
     file_reexports: HashMap<String, Vec<Reexport>>,
+    /// HTML only: class/id names referenced, resolved against CSS rules.
+    file_style_refs: HashMap<String, Vec<String>>,
 }
 
 impl Index {
@@ -71,6 +73,7 @@ impl Index {
             file_heritage: HashMap::new(),
             file_bindings: HashMap::new(),
             file_reexports: HashMap::new(),
+            file_style_refs: HashMap::new(),
         }
     }
 
@@ -118,6 +121,11 @@ impl Index {
             let (mut edges, bases) = resolve::resolve_heritage(&table, &facts);
             edges.extend(resolve::compute_overrides(&table, &bases));
             edges.extend(resolve::resolve_calls(&table, &all_refs, &facts, &bases));
+            edges.extend(resolve::resolve_style_refs(
+                &table,
+                &index.file_style_refs,
+                index.file_style_refs.keys().cloned(),
+            ));
             edges
         };
         for e in new_edges {
@@ -222,6 +230,14 @@ impl Index {
                     dirty.insert(file.clone());
                 }
             }
+            // HTML pages whose class/id references name something that just
+            // changed (a CSS rule renamed, added, or removed) need their
+            // style-ref edges re-linked the same way a caller re-resolves.
+            for (file, style_refs) in &self.file_style_refs {
+                if style_refs.iter().any(|n| affected_names.contains(n)) {
+                    dirty.insert(file.clone());
+                }
+            }
             for node in self.graph.nodes().filter(|n| n.kind.is_container()) {
                 if chain_touches(&node.id, &old_bases, &bases, &touched) {
                     dirty.insert(node.file.clone());
@@ -236,13 +252,18 @@ impl Index {
                 .collect();
             sort_refs(&mut refs);
             edges.extend(resolve::resolve_calls(&table, &refs, &facts, &bases));
+            edges.extend(resolve::resolve_style_refs(
+                &table,
+                &self.file_style_refs,
+                dirty.iter().cloned(),
+            ));
             (edges, dirty)
         };
 
         // --- Mutation: drop superseded edges, install the fresh ones. ---
         self.graph.retain_edges(|e| match e.kind {
             EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Overrides => false,
-            EdgeKind::Calls => {
+            EdgeKind::Calls | EdgeKind::Imports => {
                 identity::file_of(&e.from).map_or(true, |f| !dirty.contains(f))
             }
             _ => true,
@@ -343,6 +364,11 @@ impl Index {
                     (f.clone(), v.iter().map(store::ReexportDto::from_reexport).collect())
                 })
                 .collect(),
+            style_refs: self
+                .file_style_refs
+                .iter()
+                .map(|(f, v)| (f.clone(), v.clone()))
+                .collect(),
         };
         let path = Self::snapshot_path(root);
         if let Some(parent) = path.parent() {
@@ -399,6 +425,9 @@ impl Index {
             index
                 .file_reexports
                 .insert(f, v.into_iter().map(store::ReexportDto::into_reexport).collect());
+        }
+        for (f, v) in snap.style_refs {
+            index.file_style_refs.insert(f, v);
         }
         index.graph.reindex();
         Some(index)
@@ -460,7 +489,8 @@ impl Index {
         self.file_imports.insert(rel.clone(), art.imports);
         self.file_heritage.insert(rel.clone(), art.heritage);
         self.file_bindings.insert(rel.clone(), art.bindings);
-        self.file_reexports.insert(rel, art.reexports);
+        self.file_reexports.insert(rel.clone(), art.reexports);
+        self.file_style_refs.insert(rel, art.style_refs);
     }
 
     fn remove_facts(&mut self, file: &str) {
@@ -469,6 +499,7 @@ impl Index {
         self.file_heritage.remove(file);
         self.file_bindings.remove(file);
         self.file_reexports.remove(file);
+        self.file_style_refs.remove(file);
     }
 }
 

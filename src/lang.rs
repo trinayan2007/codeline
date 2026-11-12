@@ -112,11 +112,15 @@ static REGISTRY: [Lang; 10] = [
         query_src: include_str!("../queries/c.scm"),
         compiled: OnceCell::new(),
     },
+    // HTML never calls `tags_query()` — `extract::extract_html` walks the
+    // tree directly instead of the generic definitions+calls query model
+    // (see its doc comment for why). `query_src` is unused but required by
+    // the struct shape.
     Lang {
         name: "html",
         extensions: &["html", "htm"],
         language: tree_sitter_html::language,
-        query_src: include_str!("../queries/html.scm"),
+        query_src: "",
         compiled: OnceCell::new(),
     },
     Lang {

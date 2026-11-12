@@ -161,7 +161,7 @@ Currently supported languages with tree-sitter grammars:
 - Go
 - Java
 - C — functions, structs, unions, enums, typedefs; no import/module resolution (C has none)
-- HTML — elements identified by `id`; no call graph
+- HTML — one node per page, linked to the CSS rules (`class`/`id`) and JS functions (inline event handlers) it actually uses
 - CSS — rules keyed by selector; no call graph
 
 ## Architecture Components
