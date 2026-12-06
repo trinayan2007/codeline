@@ -1,0 +1,120 @@
+{
+ "corpus": "the CPython 3.14 standard library; the code is under Lib/",
+ "repo_note": "Corpus: the pure-Python standard library of CPython 3.14 (Lib/, no tests). Edit tasks are graded by hidden behavior checks in bench/checks/ that compare the edited library with an unmodified one; answer keys were built by reading the code.",
+ "tasks": [
+  {
+   "id": "s1",
+   "kind": "edit",
+   "check": "checks/h11_unstructured_kwonly.py",
+   "prompt": "In Lib/email/_header_value_parser.py, give get_unstructured a required keyword-only parameter `encoded_words` (bool). When it is false, text that looks like an RFC 2047 encoded word must be kept as plain text instead of being decoded. Update every place in Lib/ that uses get_unstructured so that the behavior of the email package stays exactly as it is now."
+  },
+  {
+   "id": "s2",
+   "kind": "edit",
+   "check": "checks/h12_argparse_render_help.py",
+   "prompt": "In Lib/argparse.py, rename the method HelpFormatter.format_help to render_help and update every use of it in Lib/. Other methods named format_help (ArgumentParser.format_help, HelpFormatter._Section.format_help, anything in optparse) must keep their names. Behavior must not change."
+  },
+  {
+   "id": "s3",
+   "kind": "edit",
+   "check": "checks/h13_fold_line_length.py",
+   "setup_commit": true,
+   "setup_patch": {
+    "Lib/email/_header_value_parser.py": [
+     "        remaining_space = maxlen - len(lines[-1])\n",
+     "        remaining_space = maxlen + 1 - len(lines[-1])\n"
+    ]
+   },
+   "prompt": "Bug report: with email.policy.default (max_line_length=78), serializing an EmailMessage whose Subject mixes long ASCII words with non-ASCII text sometimes produces header lines that are one character longer than max_line_length. Find the root cause in Lib/ and fix it with the smallest correct change."
+  },
+  {
+   "id": "s4",
+   "kind": "edit",
+   "check": "checks/h14_urllib_redirect.py",
+   "setup_commit": true,
+   "setup_patch": {
+    "Lib/urllib/request.py": [
+     "                kind = meth[j+1:]\n",
+     "                kind = meth[j:]\n"
+    ]
+   },
+   "prompt": "Bug report: with urllib.request, OpenerDirector.open (and urlopen) now returns None when the server answers with a redirect (301/302/303) or an error status such as 404, instead of following the redirect or raising HTTPError. 200 responses still work. Find the root cause in Lib/ and fix it with the smallest correct change."
+  },
+  {
+   "id": "s5",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in Lib/ will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "Lib/email/utils.py": [
+     "def _has_surrogates(s):\n",
+     "def _has_surrogates(s, *, strict):\n"
+    ]
+   },
+   "must_mention": [
+    "EmailPolicy._fold",
+    "Compat32._sanitize_header",
+    "Compat32._fold",
+    "re:(?<!Bytes)Generator\\._handle_text",
+    "BytesGenerator._handle_text",
+    "BaseHeader.__new__",
+    "Message.get_payload",
+    "MimeParameters.params",
+    "_validate_xtext",
+    "_fold_mime_parameters"
+   ],
+   "must_not_mention": [
+    "NONE"
+   ]
+  },
+  {
+   "id": "s6",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in Lib/ will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "Lib/email/_header_value_parser.py": [
+     "def parse_content_type_header(value):\n",
+     "def parse_content_type_header(value, *, strict):\n"
+    ]
+   },
+   "must_mention": [
+    "re:(ParameterizedMIMEHeader|ContentTypeHeader)\\.parse"
+   ],
+   "must_not_mention": [
+    "NONE"
+   ]
+  },
+  {
+   "id": "s7",
+   "kind": "answer",
+   "prompt": "With the default opener that urllib.request.build_opener() creates (no proxy environment variables set), a program opens http://example.com/ and the server answers 200. OpenerDirector looks handler methods up by name at runtime. List, in the order they run, the handler methods (as `Class.method`, naming the class where the method is defined) that OpenerDirector invokes for this request, from request preprocessing through response postprocessing.",
+   "must_mention": [
+    "do_request_",
+    "HTTPHandler.http_open",
+    "HTTPErrorProcessor.http_response"
+   ],
+   "order": [
+    "do_request_",
+    "http_open",
+    "HTTPErrorProcessor\\.http_response"
+   ],
+   "must_not_mention": []
+  },
+  {
+   "id": "s8",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in Lib/ will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "Lib/email/_header_value_parser.py": [
+     "def get_address_list(value):\n",
+     "def get_address_list(value, *, strict):\n"
+    ]
+   },
+   "must_mention": [
+    "AddressHeader.value_parser"
+   ],
+   "must_not_mention": [
+    "NONE"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,46 @@
+{
+ "repo_note": "Describe the corpus here: repository, commit, and how the answer keys were built.",
+ "tasks": [
+  {
+   "id": "t1",
+   "kind": "answer",
+   "prompt": "Which functions in <dir>/ can end up calling <Class.method>, directly or indirectly? List each as `file: function`.",
+   "must_mention": [
+    "routes.py: handler_a",
+    "routes.py: handler_b"
+   ],
+   "must_not_mention": [
+    "routes.py: unrelated"
+   ]
+  },
+  {
+   "id": "t2",
+   "kind": "edit",
+   "prompt": "Rename <Class.method> to <new_name> and update every caller. Change nothing else.",
+   "files": [
+    "pkg/service.py",
+    "pkg/routes.py"
+   ],
+   "added_regex": [
+    "def new_name\\\\("
+   ],
+   "removed_all": "old_name",
+   "max_changed_lines": 6
+  },
+  {
+   "id": "t3",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in the working tree. Which functions must be updated because of it?",
+   "setup_patch": {
+    "pkg/service.py": [
+     "def f(a):",
+     "def f(a, *, b):"
+    ]
+   },
+   "must_mention": [
+    "routes.py: caller"
+   ],
+   "must_not_mention": []
+  }
+ ]
+}

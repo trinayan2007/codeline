@@ -1,0 +1,142 @@
+{
+ "repo_note": "Corpus: CTFd (https://github.com/CTFd/CTFd) at commit 2a917e925f61682e1fb5fd453772025f7ab8c56d. Answer keys were built with grep and by reading the code, independently of Sharingan.",
+ "tasks": [
+  {
+   "id": "t1",
+   "kind": "answer",
+   "prompt": "Which functions in the CTFd/ package (ignore tests/) can end up calling sendmail (defined in CTFd/utils/email/__init__.py), directly or through other functions? Leave out the helper functions inside CTFd/utils/email/ itself; list every other such function as `file: function` (use `Class.method` for methods).",
+   "must_mention": [
+    "auth.py: confirm",
+    "auth.py: register",
+    "auth.py: reset_password",
+    "UserList.post",
+    "UserEmails.post"
+   ],
+   "must_not_mention": [
+    "login",
+    "oauth",
+    "logout"
+   ]
+  },
+  {
+   "id": "t2",
+   "kind": "answer",
+   "prompt": "Which endpoint methods in CTFd/api/v1/challenges.py are restricted to admins by a decorator? Name the decorator and the file that defines it, and list every such method as `Class.method`.",
+   "must_mention": [
+    "admins_only",
+    "ChallengeList.post",
+    "ChallengeTypes.get",
+    "Challenge.patch",
+    "Challenge.delete",
+    "ChallengeFiles.get",
+    "ChallengeTags.get",
+    "ChallengeTopics.get",
+    "ChallengeHints.get",
+    "ChallengeFlags.get",
+    "ChallengeRequirements.get",
+    "ChallengeRatings.get"
+   ],
+   "must_not_mention": [
+    "ChallengeList.get",
+    "Challenge.get",
+    "ChallengeAttempt.post",
+    "ChallengeSolves.get"
+   ]
+  },
+  {
+   "id": "t3",
+   "kind": "edit",
+   "prompt": "Add an optional keyword parameter `subject_override` (default None) to forgot_password in CTFd/utils/email/__init__.py: when it is given, send it as the email subject instead of the configured one. Then make reset_password in CTFd/auth.py call it with subject_override='Password reset request'. Change nothing else.",
+   "files": [
+    "CTFd/utils/email/__init__.py",
+    "CTFd/auth.py"
+   ],
+   "added_regex": [
+    "def forgot_password\\(email, subject_override=None\\)",
+    "subject_override (or|if|is)|if subject_override",
+    "forgot_password\\(user\\.email, subject_override=['\"]Password reset request['\"]\\)"
+   ],
+   "max_changed_lines": 16
+  },
+  {
+   "id": "t4",
+   "kind": "edit",
+   "prompt": "In CTFd/utils/validators/__init__.py, make MAX_URL_LENGTH configurable: it should come from the environment variable CTFD_MAX_URL_LENGTH (as an integer), defaulting to 2048 when it is unset. Change nothing else.",
+   "files": [
+    "CTFd/utils/validators/__init__.py"
+   ],
+   "added_regex": [
+    "MAX_URL_LENGTH\\s*=\\s*int\\(os\\.(environ\\.get|getenv)\\(['\"]CTFD_MAX_URL_LENGTH['\"],\\s*['\"]?2048['\"]?\\)\\)",
+    "(^|\\n)import os(\\n|$)"
+   ],
+   "max_changed_lines": 4
+  },
+  {
+   "id": "t5",
+   "kind": "edit",
+   "prompt": "Rename the function check_email_is_blacklisted (in CTFd/utils/email/__init__.py) to is_email_blacklisted and update every use in the repository, tests included. Change nothing else.",
+   "files": [
+    "CTFd/utils/email/__init__.py",
+    "CTFd/auth.py",
+    "CTFd/schemas/users.py",
+    "tests/utils/test_email.py"
+   ],
+   "added_regex": [
+    "def is_email_blacklisted\\(",
+    "email\\.is_email_blacklisted\\(",
+    "import .*is_email_blacklisted"
+   ],
+   "removed_all": "check_email_is_blacklisted",
+   "max_changed_lines": 20
+  },
+  {
+   "id": "t6",
+   "kind": "answer",
+   "prompt": "When a new user registers through the web registration form and email verification is enabled, trace the code path from the route handler to the function that opens the SMTP connection. List every function/method on that path in call order, as `Class.method` or `module: function`.",
+   "must_mention": [
+    "register",
+    "verify_email_address",
+    "sendmail",
+    "SMTPEmailProvider.sendmail",
+    "get_smtp"
+   ],
+   "must_not_mention": [
+    "forgot_password",
+    "password_change_alert"
+   ]
+  },
+  {
+   "id": "t7",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository's working tree (compared with git HEAD). Which existing functions in the CTFd/ package does it break, i.e. which functions must now be updated because of it? List each as `file: function`. Do not list functions that are unaffected.",
+   "setup_patch": {
+    "CTFd/utils/security/email.py": [
+     "def generate_password_reset_token(addr, timeout=1800):",
+     "def generate_password_reset_token(addr, *, purpose, timeout=1800):"
+    ]
+   },
+   "must_mention": [
+    "forgot_password",
+    "change_password"
+   ],
+   "must_not_mention": [
+    "verify_email_address",
+    "register"
+   ]
+  },
+  {
+   "id": "t8",
+   "kind": "edit",
+   "prompt": "Add an optional keyword parameter `subject` (default None) to verify_email_address in CTFd/utils/email/__init__.py: when it is given, send it as the email subject instead of the configured one. Then make only the call in CTFd/auth.py that re-sends the confirmation email (when a logged-in user asks for it again) pass subject='Your confirmation link (resent)'. Change nothing else.",
+   "files": [
+    "CTFd/utils/email/__init__.py",
+    "CTFd/auth.py"
+   ],
+   "added_regex": [
+    "def verify_email_address\\(addr, subject=None\\)",
+    "subject=['\"]Your confirmation link \\(resent\\)['\"]"
+   ],
+   "max_changed_lines": 20
+  }
+ ]
+}

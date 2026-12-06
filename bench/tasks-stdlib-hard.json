@@ -1,0 +1,48 @@
+{
+ "corpus": "the CPython 3.14 standard library; the code is under Lib/",
+ "repo_note": "Hard multi-step tasks on the CPython 3.14 standard library, graded by hidden behavior checks in bench/checks/.",
+ "tasks": [
+  {
+   "id": "q1",
+   "kind": "edit",
+   "check": "checks/q1_quote_strict.py",
+   "prompt": "In Lib/urllib/parse.py, give quote() a new required keyword-only parameter `strict` (no default). With strict=True, quote() must raise ValueError when the input string contains a '%' that is not followed by two hexadecimal digits; otherwise it behaves exactly as today. Update every call to urllib.parse.quote in Lib/ to pass strict=False, so that the behavior of the rest of the standard library does not change. Lib/ also contains other, unrelated functions named quote (in shlex, quopri, email and elsewhere): they and their callers must not change."
+  },
+  {
+   "id": "q2",
+   "kind": "edit",
+   "check": "checks/q2_email_two_bugs.py",
+   "setup_commit": true,
+   "setup_patch": {
+    "Lib/email/_encoded_words.py": [
+     "    encoded = encoded.replace(b'_', b' ')\n    return _q_byte_subber(encoded), []",
+     "    return _q_byte_subber(encoded), []"
+    ],
+    "Lib/email/headerregistry.py": [
+     "                                    utils._sanitize(value)\n",
+     "                                    utils._sanitize(value).lower()\n"
+    ]
+   },
+   "prompt": "Bug report from a mail pipeline that parses messages with email.message_from_bytes(raw, policy=email.policy.default): (1) headers that use RFC 2047 Q encoding, such as `Subject: =?utf-8?q?Hello_World?=`, come out as 'Hello_World' instead of 'Hello World'; (2) MIME parameter values come back lowercased, for example the boundary or a filename (`filename=\"Report.PDF\"` reads back as 'report.pdf'). Both used to work. Find the root causes in Lib/ and fix them with the smallest correct changes."
+  },
+  {
+   "id": "q3",
+   "kind": "edit",
+   "check": "checks/q3_redirect_limit.py",
+   "prompt": "Add a per-request redirect limit to urllib.request. urllib.request.Request gains an optional keyword argument `max_redirections` (default None), stored as the attribute `max_redirections`. When it is set, HTTPRedirectHandler must use it instead of its own max_redirections for the whole chain of redirects started by that request (the Request objects created for each redirect must keep the same limit), and raise HTTPError as it does today when the limit is exceeded. When it is None, behavior is unchanged."
+  },
+  {
+   "id": "q7",
+   "kind": "edit",
+   "check": "checks/q7_cookie_domain.py",
+   "setup_commit": true,
+   "setup_patch": {
+    "Lib/http/cookiejar.py": [
+     "if cookie.version == 0 and not (\".\"+erhn).endswith(dotdomain):",
+     "if cookie.version == 0 and not erhn.endswith(dotdomain):"
+    ]
+   },
+   "prompt": "Bug report for http.cookiejar: a site at http://example.com/ sets `Set-Cookie: sid=1; Domain=example.com; Path=/`. With the default policy, CookieJar no longer sends that cookie back to http://example.com/ itself (it is still sent to http://www.example.com/). This used to work. Find the root cause in Lib/ and fix it with the smallest correct change."
+  }
+ ]
+}

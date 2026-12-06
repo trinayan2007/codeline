@@ -1,0 +1,218 @@
+{
+ "repo_note": "Corpus: CTFd (https://github.com/CTFd/CTFd) at commit 2a917e925f61682e1fb5fd453772025f7ab8c56d. Hard tasks: plugin dispatch, same-named code, bugs whose symptom is far from the cause. Answer keys were built by reading the code, independently of Sharingan.",
+ "tasks": [
+  {
+   "id": "h1",
+   "kind": "answer",
+   "prompt": "A challenge of type 'dynamic' (the dynamic_challenges plugin) has its point value computed by a decay function at several moments. There are two decay modules: CTFd/plugins/challenges/decay.py and CTFd/plugins/dynamic_challenges/decay.py. For each moment — (create) an admin creates the challenge through the API, (update) an admin updates it through the API, (solve) a player solves it — say which decay module(s) compute a value, in the order they run. Answer with exactly three lines: `create: <module paths>`, `update: <module paths>`, `solve: <module paths in order>`.",
+   "lines": {
+    "create": {
+     "must": [
+      "re:(?<!dynamic_)challenges/decay\\.py"
+     ],
+     "must_not": [
+      "dynamic_challenges/decay"
+     ]
+    },
+    "update": {
+     "must": [
+      "dynamic_challenges/decay.py"
+     ],
+     "must_not": [
+      "re:(?<!dynamic_)challenges/decay\\.py"
+     ]
+    },
+    "solve": {
+     "order": [
+      "re:(?<!dynamic_)challenges/decay\\.py",
+      "re:dynamic_challenges/decay\\.py"
+     ]
+    }
+   }
+  },
+  {
+   "id": "h2",
+   "kind": "edit",
+   "setup_commit": true,
+   "setup_patch": {
+    "CTFd/utils/user/__init__.py": [
+     "Fails.account_id == account_id, Fails.date >= delta_ago",
+     "Fails.account_id == account_id, Fails.date <= delta_ago"
+    ]
+   },
+   "prompt": "Bug report: players who have made 10 or more wrong flag submissions at any point during the CTF are now permanently answered with \"You're submitting flags too fast\", even after waiting several minutes between attempts. Players with fewer old wrong submissions are fine. Find the root cause and fix it with the smallest correct change.",
+   "files": [
+    "CTFd/utils/user/__init__.py"
+   ],
+   "contains": {
+    "CTFd/utils/user/__init__.py": [
+     "Fails\\.date\\s*>=?\\s*delta_ago|delta_ago\\s*<=?\\s*Fails\\.date"
+    ]
+   },
+   "absent": {
+    "CTFd/utils/user/__init__.py": [
+     "Fails\\.date\\s*<=?\\s*delta_ago"
+    ]
+   },
+   "max_changed_lines": 4
+  },
+  {
+   "id": "h3",
+   "kind": "edit",
+   "setup_commit": true,
+   "setup_patch": {
+    "CTFd/plugins/dynamic_challenges/decay.py": [
+     "            Model.hidden == False,\n            Model.banned == False,\n",
+     "            Model.hidden == False,\n"
+    ]
+   },
+   "prompt": "Bug report: when an admin bans a team, the value of 'dynamic' type challenges (the dynamic_challenges plugin) that the team solved still counts the banned team's solve the next time the value is recomputed, so the challenge stays cheaper than it should be. Standard challenges that use a decay function do not have this problem. Find the root cause and fix it with the smallest correct change.",
+   "files": [
+    "CTFd/plugins/dynamic_challenges/decay.py"
+   ],
+   "contains": {
+    "CTFd/plugins/dynamic_challenges/decay.py": [
+     "banned\\s*==\\s*False|banned\\.is_\\(False\\)|~\\s*Model\\.banned|not_\\(Model\\.banned\\)"
+    ]
+   },
+   "max_changed_lines": 4
+  },
+  {
+   "id": "h4",
+   "kind": "answer",
+   "prompt": "Which functions and methods in CTFd/ can end up deleting an uploaded file through delete_file (defined in CTFd/utils/uploads/__init__.py), directly or through other calls? Include calls that go through challenge type classes looked up at runtime. Leave out CTFd/utils/uploads/ itself and tests/. List each as `file: function` (use `Class.method` for methods).",
+   "must_mention": [
+    "BaseChallenge.delete",
+    "re:(?<![A-Za-z])Challenge\\.delete",
+    "re:(?<![A-Za-z])Solution\\.delete",
+    "FilesDetail.delete",
+    "re:\\breset\\b"
+   ],
+   "must_not_mention": [
+    "export_csv",
+    "FilesList",
+    "Solution.patch",
+    "Challenge.patch"
+   ]
+  },
+  {
+   "id": "h5",
+   "kind": "answer",
+   "setup_patch": {
+    "CTFd/utils/user/__init__.py": [
+     "def get_ip(req=None):",
+     "def get_ip(req):"
+    ]
+   },
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in CTFd/ will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work.",
+   "must_mention": [
+    "re:\\bdebug\\b",
+    "re:\\btracker\\b|init_request_processors",
+    "re:\\blog\\b",
+    "re:(?<![A-Za-z])Challenge\\.get\\b",
+    "re:\\bratelimit"
+   ],
+   "must_not_mention": [
+    "BaseChallenge.solve",
+    "BaseChallenge.fail",
+    "BaseChallenge.partial",
+    "BaseChallenge.ratelimited",
+    "unlocks.py"
+   ]
+  },
+  {
+   "id": "h6",
+   "kind": "answer",
+   "prompt": "A player submits an answer through POST /api/v1/challenges/attempt for a standard challenge whose logic is 'any' and whose only flag is of type 'regex'. List, in call order, the functions and methods that run from the API handler down to the one that actually matches the submission against the regex. Use `Class.method` for methods and give the file of each.",
+   "must_mention": [
+    "ChallengeAttempt.post",
+    "BaseChallenge.attempt",
+    "challenge_attempt_any",
+    "CTFdRegexFlag.compare"
+   ],
+   "must_not_mention": [
+    "CTFdStaticFlag.compare",
+    "challenge_attempt_all",
+    "challenge_attempt_team"
+   ]
+  },
+  {
+   "id": "h7",
+   "kind": "edit",
+   "prompt": "Rename the classmethod calculate_value of DynamicValueChallenge (CTFd/plugins/dynamic_challenges/__init__.py) to recalculate_value and update every use of it in the repository, tests included. There is a different function also named calculate_value in CTFd/plugins/challenges/__init__.py: it must keep its name and its callers must not change.",
+   "files": [
+    "CTFd/plugins/dynamic_challenges/__init__.py"
+   ],
+   "contains": {
+    "CTFd/plugins/dynamic_challenges/__init__.py": [
+     "def recalculate_value\\(cls, challenge\\)",
+     "DynamicValueChallenge\\.recalculate_value\\(challenge\\)"
+    ],
+    "CTFd/plugins/challenges/__init__.py": [
+     "def calculate_value\\(challenge\\)"
+    ]
+   },
+   "removed_all": "DynamicValueChallenge.calculate_value",
+   "max_changed_lines": 6
+  },
+  {
+   "id": "h8",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in CTFd/ (not tests/) will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "CTFd/plugins/challenges/__init__.py": [
+     "    def solve(cls, user, team, challenge, request):",
+     "    def solve(cls, user, team, challenge, request, *, source):"
+    ]
+   },
+   "must_mention": [
+    "DynamicValueChallenge.solve",
+    "ChallengeAttempt.post"
+   ],
+   "must_not_mention": [
+    "BaseChallenge.fail",
+    "BaseChallenge.partial",
+    "NONE"
+   ]
+  },
+  {
+   "id": "h9",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in CTFd/ (not tests/) will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "CTFd/plugins/flags/__init__.py": [
+     "def get_flag_class(class_id):\n",
+     "def get_flag_class(type_id):\n    class_id = type_id\n"
+    ]
+   },
+   "must_mention": [
+    "NONE"
+   ],
+   "must_not_mention": [
+    "challenge_attempt",
+    "FlagTypes",
+    "logic.py"
+   ]
+  },
+  {
+   "id": "h10",
+   "kind": "answer",
+   "prompt": "There is an uncommitted change in this repository. Which functions or methods in CTFd/ (not tests/) will now raise a TypeError when they run, because of how they call the changed code? List each as `file: function` (use `Class.method` for methods; for a nested function, name the outer function). Do not list call sites that still work. If none break, answer NONE.",
+   "setup_patch": {
+    "CTFd/utils/uploads/__init__.py": [
+     "def delete_file(file_id):\n",
+     "def delete_file(fid):\n    file_id = fid\n"
+    ]
+   },
+   "must_mention": [
+    "re:\\breset\\b",
+    "FilesDetail.delete"
+   ],
+   "must_not_mention": [
+    "BaseChallenge.delete",
+    "Solution.delete",
+    "NONE"
+   ]
+  }
+ ]
+}
