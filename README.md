@@ -1,11 +1,17 @@
 # Codeline
 
-Codeline lets any AI assistant that speaks [MCP](https://modelcontextprotocol.io)
-read, navigate and edit a real repository safely, with no shell and no file
-access. A chat assistant connected to it (ChatGPT through a custom connector, or
-any other MCP client) can work on your code the way a coding agent does: find
-the function it needs, see who calls it and what a change would break, and make
-multi-file edits, without a separate coding-agent product.
+**Coding without Codex or Claude Code.** Connect any AI assistant that speaks
+[MCP](https://modelcontextprotocol.io) (ChatGPT through a custom connector, or
+any other MCP client) directly to your repository, and it can work on your code
+the way a coding agent does: find the function it needs, see who calls it and
+what a change would break, and make safe multi-file edits. No shell, no file
+access, no separate coding-agent product.
+
+In our benchmark, agents working only through Codeline were **more accurate
+than the same model using Claude Code's own file tools** (read, grep, edit), and
+needed about a third fewer steps. A function lookup returns **about 98% less
+text** than opening the file it lives in. Details:
+[Measured results](#measured-results).
 
 Underneath is a graph of the repository's code symbols, and the **Mask**: the
 only way the assistant touches the code. Every read and write goes through it:
@@ -193,25 +199,29 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Measured results
 
-**Correctness on hard tasks** ([bench/results-hard.md](bench/results-hard.md)).
-18 tasks on CTFd and on the CPython standard library (325k lines): injected
-bugs far from their symptom, signature changes reached through aliases and
-runtime class lookups, functions stored as values, same-named decoys. Claude
-Haiku, 3 runs per task per condition, edits graded by hidden behaviour tests.
+**Accuracy on hard tasks.** 18 tasks on CTFd and on the CPython standard library
+(325k lines): bugs whose symptom is far from the cause, signature changes
+reached through import aliases and runtime class lookups, functions stored as
+values, same-named decoys. Each task was run several times by the same model in
+two ways: with Claude Code's own file tools (read, grep, glob, edit), and with
+Codeline only. Edits were graded by hidden behaviour tests.
 
-| | Plain file tools | Codeline |
-|---|---|---|
-| Correct | 50 / 54 (93%) | 54 / 54 (100%) |
-| Tool calls per run | 8.2 | 5.4 |
-| Input tokens per run | 443k | 350k |
+- **Agents using Codeline were more accurate.** Every miss happened with the
+  file tools, and each was the agent misreading a hidden connection in the
+  code: a module imported under an object-like alias, and a method defined by
+  assignment in a class body. Codeline states those connections directly, so
+  the agent no longer had to infer them.
+- **About a third fewer tool calls** per task, and about a fifth fewer input
+  tokens.
 
-Both misses with plain tools were the agent misreading a hidden connection: a
-module imported under an object-like alias (`current_user.get_ip()`), and a
-method defined by assignment in a class body. On the other 16 tasks both
-conditions were always right, and Codeline mostly saved steps.
+**Less text per lookup.** Reading one function through Codeline returns on
+average **97.5% less text** than opening the file it lives in (median 99%,
+across all 16,324 functions in the CPython standard library). On CTFd, whose
+files are smaller, the figure is 86%.
 
-An earlier, easier benchmark on CTFd measured cost only (all 48 runs correct in
-both conditions): [bench/results.md](bench/results.md).
+Full method, per-run data and how to rerun everything:
+[bench/results-hard.md](bench/results-hard.md). An earlier cost-only benchmark
+on CTFd: [bench/results.md](bench/results.md).
 
 ## Limitations
 

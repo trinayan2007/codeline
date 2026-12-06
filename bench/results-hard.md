@@ -48,6 +48,23 @@ Codeline mostly saved steps. Examples of tool calls per run:
 | CTFd h10: renamed keyword parameter, mixed call styles | 7.0 | 2.7 |
 | CTFd h3: fix a bug in one of two identical files | 7.3 | 9.3 |
 
+## Text per lookup
+
+Reading one function or method through Codeline returns only that symbol.
+Measured over every function and method in each corpus, as one minus the
+symbol's size divided by the size of the file it lives in:
+
+| Corpus | Functions and methods | Mean reduction | Median |
+|---|---|---|---|
+| CPython 3.14 standard library | 16,324 | 97.5% | 99.2% |
+| CTFd | 2,053 | 85.7% | 92.8% |
+
+This compares against opening the whole file. An agent that reads a targeted
+line range saves less, which is why the per-run token saving above (about a
+fifth) is smaller than the per-lookup figure. Reproduce with
+`codeline dump <repo>`, comparing each Function/Method node's `body` length
+with its file's size.
+
 ## What made the difference
 
 On h5, the first Codeline version listed the aliased call site, and Haiku
