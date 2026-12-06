@@ -1,10 +1,34 @@
 # Codeline
 
-Codeline indexes a repository into a graph of code symbols and serves it to AI
-coding agents over [MCP](https://modelcontextprotocol.io). The agent reads and
-edits code through the graph: it asks for a function instead of a file, gets
-callers and call chains in one call, and makes edits that are hash-checked and
-syntax-checked before anything is written.
+Codeline lets any AI assistant that speaks [MCP](https://modelcontextprotocol.io)
+read, navigate and edit a real repository safely, with no shell and no file
+access. A chat assistant connected to it (ChatGPT through a custom connector, or
+any other MCP client) can work on your code the way a coding agent does: find
+the function it needs, see who calls it and what a change would break, and make
+multi-file edits, without a separate coding-agent product.
+
+Underneath is a graph of the repository's code symbols, and the **Mask**: the
+only way the assistant touches the code. Every read and write goes through it:
+
+- **Reads by symbol, not by file.** `read AuthService.login` returns that
+  method; `context` gives its callers, callees and imports; `impact` gives
+  everything that transitively depends on it, and says whether that list is
+  complete.
+- **Writes are guarded.** An edit names a symbol (or exact text in a file). It
+  is rejected if the code changed since the assistant read it, and rejected if
+  the result no longer parses. Multi-file edits and renames apply atomically or
+  not at all, and the last edit can be undone.
+- **Edits report their consequences.** When an edit changes a Python
+  signature, the result lists every call site it broke and why.
+- **Always current.** Every call re-syncs with disk first, so edits made outside
+  Codeline (by you, your editor, git) are seen immediately.
+
+What it does not do: run code. There is no shell or test-runner tool, so an
+assistant working only through Codeline can't execute tests or reproduce a
+bug at runtime the way Codex or Claude Code can. Changes are syntax-checked,
+not run.
+
+## The graph
 
 - **Symbols, not files.** Every function, class, method, constant and rule is a
   node with a stable id (`src/auth.py#class:Auth/method:login`). Code outside
@@ -13,13 +37,6 @@ syntax-checked before anything is written.
 - **Certain edges only.** A call is linked only when the target can be resolved
   without guessing (imports, receiver types, return types). Ambiguous calls get
   no edge rather than a likely one.
-- **Guarded edits.** Edits are addressed by symbol id or exact text, rejected if
-  the code changed since it was read, and rejected if the result does not
-  parse. Renames rewrite every resolved call site and import across files in
-  one transaction. The last edit can be undone.
-- **Always current.** Every tool call first re-syncs with disk (unchanged files
-  cost one `stat`), and edits update the graph in the same step that writes
-  the file.
 
 Languages: Python, JavaScript, TypeScript, TSX, Rust, Go, Java, C, HTML, CSS.
 Other text files are indexed as whole-file nodes; binary and very large files
@@ -30,9 +47,13 @@ appear in the tree without content.
 Repository maps and code-graph servers for agents usually do one of two
 things: link calls by matching names (fast, but a call to `save()` gets linked
 to every `save` in the repo), or wrap a language server (precise, but you need
-one running per language). Codeline works from the syntax tree alone, and
-differs in a few ways:
+one running per language). Most are also read-only helpers for an agent that
+already has a shell and file access. Codeline works from the syntax tree
+alone, and differs in a few ways:
 
+- **It is a complete working surface, not a lookup helper.** Reading,
+  navigation, impact analysis and editing all go through the Mask, so an
+  assistant with nothing but MCP access can do coding-agent work on a repo.
 - **It refuses rather than guesses.** A call is linked only when the target can
   be determined. Everything else is reported as unresolved, with a list of the
   same-named candidates. An agent can trust an empty "callers" list, because
@@ -69,7 +90,20 @@ cargo build --release
 # binary: target/release/codeline
 ```
 
-## Use it with an AI agent
+## Use it from a chat assistant (ChatGPT and other remote MCP clients)
+
+Serve the repository over HTTP:
+
+```bash
+codeline serve /path/to/repo --http 7461            # prints a bearer token if --token is not given
+```
+
+Every request must send `Authorization: Bearer <token>`. Put an HTTPS tunnel
+in front of it when the client is not on the same machine, then add the tunnel
+URL as a custom MCP connector in the client. The assistant then has the full
+tool set below, and every edit it makes goes through the Mask's checks.
+
+## Use it with a coding agent (Claude Code, Cursor)
 
 From the repository you want to work on:
 
@@ -87,15 +121,6 @@ Or configure the MCP server by hand:
   }
 }
 ```
-
-For clients that need a remote HTTP endpoint (e.g. ChatGPT connectors):
-
-```bash
-codeline serve . --http 7461            # prints a bearer token if --token is not given
-```
-
-Every request must send `Authorization: Bearer <token>`. Put an HTTPS tunnel
-in front of it if the client is not on the same machine.
 
 The index is cached in `.codeline/` inside the repository (add it to
 `.gitignore`, or run `init --gitignore`). Deleting it is safe; it is rebuilt.
