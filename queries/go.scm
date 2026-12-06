@@ -1,4 +1,4 @@
-; Sharingan tags query — Go
+; Codeline tags query — Go
 ; See python.scm for capture conventions. Go-specific notes:
 ;   * Methods live OUTSIDE their type (`func (s *Server) Start()`), so the
 ;     receiver type is captured as @recv.type and extract synthesizes the

@@ -1,5 +1,5 @@
 /target
 **/*.rs.bk
-.sharingan/
+.codeline/
 __pycache__/
-*.sharingan-tmp
+*.codeline-tmp

@@ -1,4 +1,4 @@
-; Sharingan tags query — CSS
+; Codeline tags query — CSS
 ; See python.scm for capture conventions.
 ; Only rules are captured; CSS has no calls, and @import is not captured.
 

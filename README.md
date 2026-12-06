@@ -1,6 +1,6 @@
-# Sharingan
+# Codeline
 
-Sharingan indexes a repository into a graph of code symbols and serves it to AI
+Codeline indexes a repository into a graph of code symbols and serves it to AI
 coding agents over [MCP](https://modelcontextprotocol.io). The agent reads and
 edits code through the graph: it asks for a function instead of a file, gets
 callers and call chains in one call, and makes edits that are hash-checked and
@@ -30,7 +30,7 @@ appear in the tree without content.
 Repository maps and code-graph servers for agents usually do one of two
 things: link calls by matching names (fast, but a call to `save()` gets linked
 to every `save` in the repo), or wrap a language server (precise, but you need
-one running per language). Sharingan works from the syntax tree alone, and
+one running per language). Codeline works from the syntax tree alone, and
 differs in a few ways:
 
 - **It refuses rather than guesses.** A call is linked only when the target can
@@ -63,10 +63,10 @@ differs in a few ways:
 ## Install
 
 ```bash
-git clone <this repo> sharingan
-cd sharingan
+git clone https://github.com/trinayan2007/codeline
+cd codeline
 cargo build --release
-# binary: target/release/sharingan
+# binary: target/release/codeline
 ```
 
 ## Use it with an AI agent
@@ -74,8 +74,8 @@ cargo build --release
 From the repository you want to work on:
 
 ```bash
-/path/to/sharingan init .              # writes/merges .mcp.json for Claude Code and Cursor
-/path/to/sharingan init . --claude-md  # also adds a short note to CLAUDE.md telling the agent to use the tools
+/path/to/codeline init .              # writes/merges .mcp.json for Claude Code and Cursor
+/path/to/codeline init . --claude-md  # also adds a short note to CLAUDE.md telling the agent to use the tools
 ```
 
 Or configure the MCP server by hand:
@@ -83,7 +83,7 @@ Or configure the MCP server by hand:
 ```json
 {
   "mcpServers": {
-    "sharingan": { "command": "/path/to/sharingan", "args": ["serve", "/path/to/repo"] }
+    "codeline": { "command": "/path/to/codeline", "args": ["serve", "/path/to/repo"] }
   }
 }
 ```
@@ -91,13 +91,13 @@ Or configure the MCP server by hand:
 For clients that need a remote HTTP endpoint (e.g. ChatGPT connectors):
 
 ```bash
-sharingan serve . --http 7461            # prints a bearer token if --token is not given
+codeline serve . --http 7461            # prints a bearer token if --token is not given
 ```
 
 Every request must send `Authorization: Bearer <token>`. Put an HTTPS tunnel
 in front of it if the client is not on the same machine.
 
-The index is cached in `.sharingan/` inside the repository (add it to
+The index is cached in `.codeline/` inside the repository (add it to
 `.gitignore`, or run `init --gitignore`). Deleting it is safe; it is rebuilt.
 
 ## Tools
@@ -127,21 +127,21 @@ Every argument that names code accepts an id or a name such as
 ## Command line
 
 ```bash
-sharingan index <path>                       # build the index, print counts
-sharingan symbols <path>                     # list every node id
-sharingan impact <path> <id> --depth 3       # transitive callers
-sharingan context <path> <id>                # neighbours of one node (JSON)
-sharingan audit <path>                       # per language: calls linked vs refused, and why
-sharingan audit <path> --sample 50           # print linked calls with their call expression
-sharingan stats <path>                       # tokens returned through MCP vs reading the same files whole
-sharingan serve-web <path> --port 8080       # web dashboard (build it first, see below)
+codeline index <path>                       # build the index, print counts
+codeline symbols <path>                     # list every node id
+codeline impact <path> <id> --depth 3       # transitive callers
+codeline context <path> <id>                # neighbours of one node (JSON)
+codeline audit <path>                       # per language: calls linked vs refused, and why
+codeline audit <path> --sample 50           # print linked calls with their call expression
+codeline stats <path>                       # tokens returned through MCP vs reading the same files whole
+codeline serve-web <path> --port 8080       # web dashboard (build it first, see below)
 ```
 
 ### Dashboard
 
 ```bash
 cd dashboard && npm install && npm run build
-sharingan serve-web /path/to/repo
+codeline serve-web /path/to/repo
 ```
 
 The dashboard shows the file tree with each file's heading, symbols and loose
@@ -174,7 +174,7 @@ bugs far from their symptom, signature changes reached through aliases and
 runtime class lookups, functions stored as values, same-named decoys. Claude
 Haiku, 3 runs per task per condition, edits graded by hidden behaviour tests.
 
-| | Plain file tools | Sharingan |
+| | Plain file tools | Codeline |
 |---|---|---|
 | Correct | 50 / 54 (93%) | 54 / 54 (100%) |
 | Tool calls per run | 8.2 | 5.4 |
@@ -183,7 +183,7 @@ Haiku, 3 runs per task per condition, edits graded by hidden behaviour tests.
 Both misses with plain tools were the agent misreading a hidden connection: a
 module imported under an object-like alias (`current_user.get_ip()`), and a
 method defined by assignment in a class body. On the other 16 tasks both
-conditions were always right, and Sharingan mostly saved steps.
+conditions were always right, and Codeline mostly saved steps.
 
 An earlier, easier benchmark on CTFd measured cost only (all 48 runs correct in
 both conditions): [bench/results.md](bench/results.md).
@@ -192,7 +192,7 @@ both conditions): [bench/results.md](bench/results.md).
 
 - Method calls whose receiver type cannot be determined from the source
   (untyped parameters, loop variables, chained calls like `a().b()`) are not
-  linked. `sharingan audit` shows how many such calls a repository has.
+  linked. `codeline audit` shows how many such calls a repository has.
 - No language-server integration yet; types come from the syntax tree only.
 - Each `serve` process holds the index in memory (about 100 MB for a
   2,000-file repository).

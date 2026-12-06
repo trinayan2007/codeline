@@ -8,8 +8,8 @@ Python including tests).
 fresh agent with the same model and the same prompt, in its own clean clone:
 
 - **plain** — the agent's standard file tools (read, grep, glob, edit).
-- **sharingan** — Sharingan tools only, called through a one-word shell
-  command per run (`<repo>.sg <tool> '<json>'`).
+- **codeline** — Codeline tools only, called through a one-word shell
+  command per run (`<repo>.cl <tool> '<json>'`).
 
 Answers are graded against keys built with grep and by reading the code;
 edits are graded from `git diff` (allowed files, required changes,
@@ -23,7 +23,7 @@ excluding the host agent's own system prompt that is re-sent every turn.
 
 ## Results (medians of 3 runs)
 
-| Task | Correct (plain / Sharingan) | Turns, median | Total input tokens, median | Excl. fixed prompt, median |
+| Task | Correct (plain / Codeline) | Turns, median | Total input tokens, median | Excl. fixed prompt, median |
 |---|---|---|---|---|
 | Who reaches sendmail (multi-hop callers) | 3/3 · 3/3 | 6 → 4 | 323,003 → 214,296 (-34%) | 35,119 → 17,644 (-50%) |
 | Admin-only endpoints in a 1.4k-line file | 3/3 · 3/3 | 2 → 2 | 103,112 → 103,042 (-0%) | 5,672 → 4,800 (-15%) |
@@ -43,14 +43,14 @@ Total input tokens −16%, excluding the fixed prompt −30%, turns −16%.
   (`rename`, `changes`) that also returns the evidence, so no follow-up reads.
 - **Multi-hop callers (−50%)** come from one `impact` call instead of grepping
   each layer.
-- **Tracing register → SMTP (+80%)** is slower with Sharingan. One step is a
+- **Tracing register → SMTP (+80%)** is slower with Codeline. One step is a
   runtime lookup (`PROVIDERS.get(provider).sendmail(...)`) that static
   analysis cannot resolve, so `path` returns no chain and the agent reads the
   functions one by one. With plain tools the agent reads the two short files
   directly.
 - **Editing one of two near-identical calls (+30%)** needs the surrounding
   code to pick the right call; agents read the whole function either way, and
-  the Sharingan runs spent an extra turn looking around first.
+  the Codeline runs spent an extra turn looking around first.
 - **Finding decorated endpoints in one file (−15%)** is a single grep in both
   conditions.
 
@@ -68,7 +68,7 @@ were being marked wrong. Both conditions were re-graded with the same rules.
 ## Limitations
 
 - One codebase, one language (Python), one model.
-- The Sharingan condition forbids the agent's built-in file tools, to measure
+- The Codeline condition forbids the agent's built-in file tools, to measure
   the tools themselves; with both toolsets available results may differ.
 - Tool calls go through a shell wrapper that starts a server process per
   call. A real MCP client keeps one server running, which removes per-call
@@ -79,8 +79,8 @@ were being marked wrong. Both conditions were re-graded with the same rules.
 ```bash
 git clone https://github.com/CTFd/CTFd ctfd && git -C ctfd checkout 2a917e925f61682e1fb5fd453772025f7ab8c56d
 cargo build --release
-for r in 1 2 3; do python3 bench/bench.py prepare ctfd /tmp/sgbench$r base,sg; done
-python3 bench/bench.py prompt /tmp/sgbench1 t1 sg    # prompt for one run
-# run each prompt in a fresh agent, record "<task> <condition> <agent-id>" in /tmp/sgbenchN/runs.txt
-python3 bench/summarize.py <transcript-dir> /tmp/sgbench1 /tmp/sgbench2 /tmp/sgbench3
+for r in 1 2 3; do python3 bench/bench.py prepare ctfd /tmp/clbench$r base,cl; done
+python3 bench/bench.py prompt /tmp/clbench1 t1 cl    # prompt for one run
+# run each prompt in a fresh agent, record "<task> <condition> <agent-id>" in /tmp/clbenchN/runs.txt
+python3 bench/summarize.py <transcript-dir> /tmp/clbench1 /tmp/clbench2 /tmp/clbench3
 ```

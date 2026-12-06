@@ -5,12 +5,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sharingan::{EdgeKind, Index};
+use codeline::{EdgeKind, Index};
 
 /// Fresh, unique fixture dir per test (tests run in parallel).
 fn fixture(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("sharingan-tests")
+        .join("codeline-tests")
         .join(format!("{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -676,11 +676,11 @@ fn css_rule_names_never_leak_into_unrelated_code_calls() {
 fn tsx_files_parse_jsx_without_syntax_errors() {
     // .tsx uses the TSX grammar; JSX is a syntax error under plain TypeScript,
     // and the pre-write syntax check in `replace_body` would reject it.
-    let lang = sharingan::lang::detect(Path::new("Button.tsx")).expect("tsx must be recognized");
+    let lang = codeline::lang::detect(Path::new("Button.tsx")).expect("tsx must be recognized");
     assert_eq!(lang.name, "tsx");
 
     let source = "export function Button({ label }: { label: string }) {\n  return <button className=\"btn\">{label}</button>;\n}\n";
-    let tree = sharingan::parse::parse(lang, source).expect("grammar must initialize");
+    let tree = codeline::parse::parse(lang, source).expect("grammar must initialize");
     assert!(
         !tree.root_node().has_error(),
         "valid JSX must not be reported as a syntax error"

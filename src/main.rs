@@ -1,14 +1,14 @@
-//! `sharingan` CLI: index inspection commands, the MCP server (`serve`),
+//! `codeline` CLI: index inspection commands, the MCP server (`serve`),
 //! the web UI (`serve-web`), repo setup (`init`), and token usage (`stats`).
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sharingan::Index;
+use codeline::Index;
 
 #[derive(Parser)]
-#[command(name = "sharingan", version, about = "Code graph and guarded edits for AI coding agents (MCP server and CLI)")]
+#[command(name = "codeline", version, about = "Code graph and guarded edits for AI coding agents (MCP server and CLI)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -59,14 +59,14 @@ enum Cmd {
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Also add a short "use the sharingan tools" section to CLAUDE.md.
+        /// Also add a short "use the codeline tools" section to CLAUDE.md.
         #[arg(long)]
         claude_md: bool,
-        /// Also add .sharingan/ to .gitignore.
+        /// Also add .codeline/ to .gitignore.
         #[arg(long)]
         gitignore: bool,
     },
-    /// Show token usage recorded for Sharingan tool calls.
+    /// Show token usage recorded for Codeline tool calls.
     Stats {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -85,11 +85,11 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Audit { path, sample, lang } => {
             if sample > 0 {
-                let mask = sharingan::Mask::open(&path)?;
+                let mask = codeline::Mask::open(&path)?;
                 let g = &mask.index.graph;
                 let mut targets: Vec<&str> = g
                     .edges()
-                    .filter(|e| e.kind == sharingan::EdgeKind::Calls)
+                    .filter(|e| e.kind == codeline::EdgeKind::Calls)
                     .map(|e| e.to.as_str())
                     .collect();
                 targets.sort();
@@ -143,7 +143,7 @@ fn main() -> Result<()> {
                 t.elapsed()
             );
             match index.save(&path) {
-                Ok(()) => println!("snapshot written to .sharingan/index.json"),
+                Ok(()) => println!("snapshot written to .codeline/index.json"),
                 Err(e) => eprintln!("snapshot not written: {e}"),
             }
         }
@@ -179,17 +179,17 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&nodes)?);
         }
         Cmd::Serve { path, http, token } => match http {
-            Some(port) => sharingan::mcp::serve_http(&path, port, token)?,
-            None => sharingan::mcp::serve(&path)?,
+            Some(port) => codeline::mcp::serve_http(&path, port, token)?,
+            None => codeline::mcp::serve(&path)?,
         },
         Cmd::Init { path, claude_md, gitignore } => {
-            println!("{}", sharingan::usage::init(&path, claude_md, gitignore)?);
+            println!("{}", codeline::usage::init(&path, claude_md, gitignore)?);
         }
         Cmd::Stats { path } => {
-            print!("{}", sharingan::usage::stats(&path)?);
+            print!("{}", codeline::usage::stats(&path)?);
         }
         Cmd::ServeWeb { path, port } => {
-            sharingan::web_server::serve(&path, port)?;
+            codeline::web_server::serve(&path, port)?;
         }
     }
     Ok(())

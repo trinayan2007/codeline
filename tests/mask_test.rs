@@ -5,11 +5,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sharingan::{EdgeKind, Mask};
+use codeline::{EdgeKind, Mask};
 
 fn fixture(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("sharingan-mask-tests")
+        .join("codeline-mask-tests")
         .join(format!("{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -202,7 +202,7 @@ fn warm_start_loads_snapshot_and_stays_correct() {
 
     // First open builds and writes the snapshot.
     drop(Mask::open(&root).unwrap());
-    assert!(root.join(".sharingan").join("index.json").exists());
+    assert!(root.join(".codeline").join("index.json").exists());
 
     // The second open loads the snapshot and still sees later external edits.
     write(&root, "c.py", "def newcomer():\n    return 3\n");

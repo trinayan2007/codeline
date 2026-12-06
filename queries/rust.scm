@@ -1,4 +1,4 @@
-; Sharingan tags query — Rust
+; Codeline tags query — Rust
 ; See python.scm for capture conventions.
 
 ; --- definitions ---

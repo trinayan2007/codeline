@@ -1,11 +1,11 @@
-//! Sharingan: a code intelligence engine.
+//! Codeline: a code intelligence engine.
 //!
 //! Indexes a repository into a graph of symbol nodes with stable ids, and
 //! serves it over MCP and a web UI. See `ARCHITECTURE.md` for the design.
 //!
 //! Example:
 //! ```no_run
-//! use sharingan::Index;
+//! use codeline::Index;
 //! let index = Index::build(std::path::Path::new(".")).unwrap();
 //! println!("{} symbols", index.graph.node_count());
 //! for hit in index.graph.impact("src/lib.rs#fn:main", 3) {

@@ -371,9 +371,9 @@ impl Index {
 
     // -- persistence ---------------------------------------------------------
 
-    /// Snapshot path: `<root>/.sharingan/index.json`.
+    /// Snapshot path: `<root>/.codeline/index.json`.
     fn snapshot_path(root: &Path) -> std::path::PathBuf {
-        root.join(".sharingan").join("index.json")
+        root.join(".codeline").join("index.json")
     }
 
     /// Writes the index snapshot atomically (temp file, then rename). Errors

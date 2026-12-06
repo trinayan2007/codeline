@@ -41,7 +41,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
   let dist_root = find_dist_root(&exe_dir);
   let dist_canon = dist_root.canonicalize().unwrap_or_else(|_| dist_root.clone());
 
-  eprintln!("Sharingan Web UI Server running on http://localhost:{}...", port);
+  eprintln!("Codeline Web UI Server running on http://localhost:{}...", port);
   eprintln!("Open the URL in your browser, then choose a local codebase to index.");
 
   for mut request in server.incoming_requests() {
@@ -99,13 +99,13 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
           continue;
         }
         let new_root = PathBuf::from(path_str);
-        eprintln!("sharingan web: opening codebase at {}", new_root.display());
+        eprintln!("codeline web: opening codebase at {}", new_root.display());
         match Mask::open(&new_root) {
           Ok(new_mask) => {
             let sym_count = new_mask.index.graph.node_count();
             let edge_count = new_mask.index.graph.edge_count();
             mask_opt = Some(new_mask);
-            eprintln!("sharingan web: indexed {} symbols, {} edges", sym_count, edge_count);
+            eprintln!("codeline web: indexed {} symbols, {} edges", sym_count, edge_count);
             let response_val = json!({
               "jsonrpc": "2.0",
               "id": id,
@@ -119,7 +119,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
             send_json(request, &response_val);
           }
           Err(e) => {
-            eprintln!("sharingan web: failed to open {}: {}", path_str, e);
+            eprintln!("codeline web: failed to open {}: {}", path_str, e);
             let response_val = json!({
               "jsonrpc": "2.0",
               "id": id,
@@ -264,7 +264,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
     }
 
     if !file_path.exists() {
-      let body = "Sharingan UI Static Assets Missing.\n\n\
+      let body = "Codeline UI Static Assets Missing.\n\n\
                   Please run the following commands in the dashboard directory to compile the UI:\n\
                   cd dashboard\n\
                   npm install\n\

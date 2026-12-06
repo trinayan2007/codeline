@@ -1,4 +1,4 @@
-; Sharingan tags query — JavaScript / JSX
+; Codeline tags query — JavaScript / JSX
 ; See python.scm for capture conventions.
 
 ; --- definitions ---

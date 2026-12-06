@@ -5,11 +5,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sharingan::{EdgeKind, Index, Mask};
+use codeline::{EdgeKind, Index, Mask};
 
 fn fixture(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("sharingan-tests")
+        .join("codeline-tests")
         .join(format!("hard-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -198,18 +198,18 @@ fn init_never_destroys_existing_config() {
     let root = fixture("init");
     let jsonc = "{\n  \"mcpServers\": { \"github\": { \"command\": \"gh\" } },\n}\n";
     write(&root, ".mcp.json", jsonc);
-    assert!(sharingan::usage::init(&root, false, false).is_err());
+    assert!(codeline::usage::init(&root, false, false).is_err());
     assert_eq!(fs::read_to_string(root.join(".mcp.json")).unwrap(), jsonc);
 
     let other = fixture("init-utf8");
     fs::write(other.join(".gitignore"), b"build/\n\xff\n").unwrap();
-    assert!(sharingan::usage::init(&other, false, true).is_err());
+    assert!(codeline::usage::init(&other, false, true).is_err());
     assert!(!other.join(".mcp.json").exists(), "nothing written when any input is unreadable");
     assert_eq!(fs::read(other.join(".gitignore")).unwrap(), b"build/\n\xff\n");
 
     let ok = fixture("init-ok");
     write(&ok, ".mcp.json", "{\"mcpServers\": {\"github\": {\"command\": \"gh\"}}}");
-    sharingan::usage::init(&ok, false, true).unwrap();
+    codeline::usage::init(&ok, false, true).unwrap();
     let cfg = fs::read_to_string(ok.join(".mcp.json")).unwrap();
-    assert!(cfg.contains("github") && cfg.contains("sharingan"));
+    assert!(cfg.contains("github") && cfg.contains("codeline"));
 }

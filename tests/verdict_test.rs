@@ -4,10 +4,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sharingan::Mask;
+use codeline::Mask;
 
 fn fixture(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("sharingan-verdict-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("codeline-verdict-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     root

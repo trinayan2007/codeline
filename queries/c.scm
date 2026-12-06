@@ -1,4 +1,4 @@
-; Sharingan tags query — C
+; Codeline tags query — C
 ; See python.scm for capture conventions.
 ; No import patterns: #include does not bind a named symbol, and calls resolve
 ; by plain name.

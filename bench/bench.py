@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""A/B benchmark: runs the same tasks with the same model using file tools or Sharingan.
+"""A/B benchmark: runs the same tasks with the same model using file tools or Codeline.
 
   bench.py prepare <source-repo> <workdir> [conditions]   copy corpus, one clean clone per task x condition
   bench.py prompt  <workdir> <task> <condition>           print the exact agent prompt
   bench.py grade   <workdir> <runs.txt> <transcript-dir>  grade answers/diffs + token accounting
 
-Conditions: base (Read/Grep/Edit only), sg (Sharingan only), hybrid (both).
+Conditions: base (Read/Grep/Edit only), cl (Codeline only), hybrid (both).
 runs.txt lines: <task> <condition> <agent-id>   (the agent id names its transcript)
 Transcripts are Claude Code subagent JSONL files: <transcript-dir>/agent-<id>.jsonl.
 
@@ -23,14 +23,14 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SG = os.path.join(HERE, "sg.py")
-# Task file: $SHARINGAN_TASKS, else bench/tasks.json (format: bench/tasks.example.json).
-TASKS_FILE = os.environ.get("SHARINGAN_TASKS") or os.path.join(HERE, "tasks.json")
+CL = os.path.join(HERE, "cl.py")
+# Task file: $CODELINE_TASKS, else bench/tasks.json (format: bench/tasks.example.json).
+TASKS_FILE = os.environ.get("CODELINE_TASKS") or os.path.join(HERE, "tasks.json")
 _FILE = json.load(open(TASKS_FILE)) if os.path.exists(TASKS_FILE) else {"tasks": []}
 TASKS = {t["id"]: t for t in _FILE["tasks"]}
 CORPUS = _FILE.get("corpus", "CTFd, a Flask application")
 
-SG_TOOLS = """search {query} · grep {pattern,path?} · map {path?,depth?} · outline {path} · read {symbol | [symbols]} · context {symbol} · impact {symbol,depth?,within?} (says if complete) · edit {symbol|file,old,new} or edit {edits:[{symbol|file,old,new},...]} (exact text, occurs once; atomic, syntax-checked) · changes {base?} (uncommitted changes → changed symbols, every call site into them with its arguments, all callers) · path {from,to} (shortest call chain, with the call expression at each hop) · replace_body {symbol,new_code,expected_hash} · add_symbol {file,code,anchor?} · delete_symbol {symbol,expected_hash} · rename {symbol,new_name} (all call sites + imports; verifies nothing is left).
+CL_TOOLS = """search {query} · grep {pattern,path?} · map {path?,depth?} · outline {path} · read {symbol | [symbols]} · context {symbol} · impact {symbol,depth?,within?} (says if complete) · edit {symbol|file,old,new} or edit {edits:[{symbol|file,old,new},...]} (exact text, occurs once; atomic, syntax-checked) · changes {base?} (uncommitted changes → changed symbols, every call site into them with its arguments, all callers) · path {from,to} (shortest call chain, with the call expression at each hop) · replace_body {symbol,new_code,expected_hash} · add_symbol {file,code,anchor?} · delete_symbol {symbol,expected_hash} · rename {symbol,new_name} (all call sites + imports; verifies nothing is left).
 `symbol` takes an id or a name like `Class.method`. Graph edges are certain, never guessed. Edits are syntax-checked and written by the tool — no need to re-read or compile."""
 
 
@@ -38,11 +38,11 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def prepare(src, work, conditions=("base", "sg")):
+def prepare(src, work, conditions=("base", "cl")):
     base = os.path.join(work, "base")
     if not os.path.isdir(base):
         shutil.copytree(src, base, ignore=shutil.ignore_patterns(
-            ".git", ".venv", "venv", "node_modules", "__pycache__", "instance", ".sharingan"))
+            ".git", ".venv", "venv", "node_modules", "__pycache__", "instance", ".codeline"))
         run(["git", "init", "-q"], cwd=base)
         run(["git", "add", "-A"], cwd=base)
         run(["git", "-c", "user.email=b@x", "-c", "user.name=bench", "commit", "-qm", "base"], cwd=base)
@@ -58,13 +58,13 @@ def prepare(src, work, conditions=("base", "sg")):
                 open(path, "w").write(src.replace(old, new))
             if TASKS[t].get("setup_commit"):  # folded into the only commit, so history does not reveal it
                 run(["git", "-c", "user.email=b@x", "-c", "user.name=bench", "commit", "-q", "--amend", "-am", "base"], cwd=d)
-            if c != "base":  # per-run wrapper script: `<clone>.sg <tool> '<json>'`
-                shim = d + ".sg"
+            if c != "base":  # per-run wrapper script: `<clone>.cl <tool> '<json>'`
+                shim = d + ".cl"
                 with open(shim, "w") as fh:
-                    fh.write(f"#!/bin/sh\nexec {sys.executable} -I {SG} {d} \"$@\"\n")
+                    fh.write(f"#!/bin/sh\nexec {sys.executable} -I {CL} {d} \"$@\"\n")
                 os.chmod(shim, 0o755)
             if c != "base":  # build the index up front, one process at a time
-                run([sys.executable, "-I", SG, d, "search", '{"query":"x","limit":1}'])
+                run([sys.executable, "-I", CL, d, "search", '{"query":"x","limit":1}'])
     print(f"prepared {len(TASKS) * len(conditions)} clones under {work}/runs")
 
 
@@ -75,15 +75,15 @@ def prompt(work, task, cond):
     head = f"You are a coding agent being benchmarked. Repository: {repo} ({CORPUS}).\n\nTASK: {t['prompt']}\n\n"
     if cond == "base":
         rules = ("RULES: Use your standard tools — Read, Grep, Glob, Edit, and Bash (only for commands like "
-                 "`python3 -m py_compile` or `git diff`). Do not use any script named sg.py. Work only inside the "
+                 "`python3 -m py_compile` or `git diff`). Do not use any script named cl.py. Work only inside the "
                  "repository; do not commit. Be accurate and complete; stop as soon as the task is done.")
-    elif cond == "sg":
-        rules = (f"TOOLS: use only the Sharingan code graph, via Bash: `{repo}.sg <tool> '<json>'`\n{SG_TOOLS}\n"
+    elif cond == "cl":
+        rules = (f"TOOLS: use only the Codeline code graph, via Bash: `{repo}.cl <tool> '<json>'`\n{CL_TOOLS}\n"
                  "Do not read or change repo files any other way (no Read/Grep/Glob/Edit, cat, grep, sed, git). "
                  "Don't commit. Stop as soon as the task is done.")
     else:
-        rules = (f"TOOLS: you have your standard tools AND the Sharingan code graph, via Bash: "
-                 f"`{repo}.sg <tool> '<json>'`\n{SG_TOOLS}\nUse whichever is cheaper for each step. "
+        rules = (f"TOOLS: you have your standard tools AND the Codeline code graph, via Bash: "
+                 f"`{repo}.cl <tool> '<json>'`\n{CL_TOOLS}\nUse whichever is cheaper for each step. "
                  "Work only inside the repository; don't commit. Stop as soon as the task is done.")
     return head + rules + f"\n\nFinish your reply with exactly:\n{finish}\nTOOL_CALLS: <how many tool calls you made>"
 
@@ -208,7 +208,7 @@ def grade_all(work, runs_file, tdir):
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "prepare":
-        prepare(sys.argv[2], sys.argv[3], tuple(sys.argv[4].split(",")) if len(sys.argv) > 4 else ("base", "sg"))
+        prepare(sys.argv[2], sys.argv[3], tuple(sys.argv[4].split(",")) if len(sys.argv) > 4 else ("base", "cl"))
     elif cmd == "prompt":
         print(prompt(sys.argv[2], sys.argv[3], sys.argv[4]))
     elif cmd == "grade":

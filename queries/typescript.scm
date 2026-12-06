@@ -1,4 +1,4 @@
-; Sharingan tags query — TypeScript
+; Codeline tags query — TypeScript
 ; See python.scm for capture conventions.
 
 ; --- definitions ---

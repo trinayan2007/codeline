@@ -41,8 +41,8 @@ pub fn walk(root: &Path) -> Vec<Discovered> {
         if !entry.file_type().map_or(false, |t| t.is_file()) {
             continue;
         }
-        // Skip temp files from Sharingan's atomic writes.
-        if path.extension().map_or(false, |e| e == "sharingan-tmp") {
+        // Skip temp files from Codeline's atomic writes.
+        if path.extension().map_or(false, |e| e == "codeline-tmp") {
             continue;
         }
         let (mtime_ns, size) = match entry.metadata() {

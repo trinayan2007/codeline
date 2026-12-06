@@ -274,7 +274,7 @@ impl Mask {
             None => {
                 let built = Index::build(&root)?;
                 if let Err(e) = built.save(&root) {
-                    eprintln!("sharingan: could not write snapshot: {e}");
+                    eprintln!("codeline: could not write snapshot: {e}");
                 }
                 built
             }
@@ -316,7 +316,7 @@ impl Mask {
             return;
         }
         if let Err(e) = self.index.save(&self.root) {
-            eprintln!("sharingan: could not write snapshot: {e}");
+            eprintln!("codeline: could not write snapshot: {e}");
         }
         self.dirty = false;
         self.last_save = std::time::Instant::now();
@@ -1833,7 +1833,7 @@ impl Mask {
             fs::create_dir_all(parent)?;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let tmp = path.with_file_name(format!(".{name}.{}.sharingan-tmp", std::process::id()));
+        let tmp = path.with_file_name(format!(".{name}.{}.codeline-tmp", std::process::id()));
         fs::write(&tmp, bytes)?;
         if let Ok(meta) = fs::metadata(&path) {
             let _ = fs::set_permissions(&tmp, meta.permissions());

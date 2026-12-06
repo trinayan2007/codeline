@@ -1,11 +1,11 @@
 //! On-disk snapshot of a built index, for warm starts.
 //!
 //! `Index::save` serializes nodes, edges, per-file facts, digests, and stats to
-//! `.sharingan/index.json` inside the repo. `Index::load` restores it; the
+//! `.codeline/index.json` inside the repo. `Index::load` restores it; the
 //! caller then runs `refresh()`, which skips files whose mtime and size are
 //! unchanged. The snapshot is a cache: any load problem (version mismatch,
 //! unknown language, corrupt file) returns `None` and the caller rebuilds from
-//! source. Deleting `.sharingan/` is safe.
+//! source. Deleting `.codeline/` is safe.
 
 use serde::{Deserialize, Serialize};
 

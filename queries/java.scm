@@ -1,4 +1,4 @@
-; Sharingan tags query — Java
+; Codeline tags query — Java
 ; See python.scm for capture conventions. Java-specific notes:
 ;   * `speak()` with no receiver is an implicit-this call → @ref.selfmethod
 ;     (extract sets receiver = "this"), resolved through the enclosing class.

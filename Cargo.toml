@@ -1,5 +1,5 @@
 [package]
-name = "sharingan"
+name = "codeline"
 version = "0.1.0"
 edition = "2021"
 description = "Indexes a repository into a graph of code symbols and serves it to AI coding agents over MCP, with guarded edits."
@@ -9,11 +9,11 @@ categories = ["development-tools", "command-line-utilities"]
 license = "MIT"
 
 [[bin]]
-name = "sharingan"
+name = "codeline"
 path = "src/main.rs"
 
 [lib]
-name = "sharingan"
+name = "codeline"
 path = "src/lib.rs"
 
 [dependencies]

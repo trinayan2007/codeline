@@ -1,4 +1,4 @@
-; Sharingan tags query — Python
+; Codeline tags query — Python
 ; Capture conventions (shared by all query files):
 ;   @name                 identifier of the definition, callee, or imported name
 ;   @def.<kind>           a definition node (kind → SymbolKind::from_capture)

@@ -13,7 +13,7 @@
 | `src/resolve.rs` | Turn call sites, imports and inheritance into edges. |
 | `src/graph.rs` | In-memory graph with adjacency, `impact` and `context` queries. |
 | `src/pipeline.rs` | `Index`: full build, incremental update, refresh from disk, snapshot save/load. |
-| `src/store.rs` | Snapshot format (`.sharingan/index.json`). |
+| `src/store.rs` | Snapshot format (`.codeline/index.json`). |
 | `src/search.rs` | BM25 over identifier-split tokens. |
 | `src/mask.rs` | Read and edit operations used by every client: lookup, search, grep, outline, changes, path, guarded edits, rename, undo. |
 | `src/arity.rs` | Checks a Python call against a parameter list (would it raise `TypeError`). |
@@ -119,7 +119,7 @@ may change the signature) get no verdict. `changes` also lists:
 A call through an imported module carries a note naming the import line that
 binds the receiver.
 
-`sharingan audit` reports, per language, how many call sites were linked and
+`codeline audit` reports, per language, how many call sites were linked and
 classifies the rest (library/builtin, ambiguous name, unknown receiver).
 
 ## Incremental updates

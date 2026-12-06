@@ -359,7 +359,7 @@ export const App: React.FC = () => {
     return (
       <div className="picker-screen">
         <div className="picker-card">
-          <div className="picker-logo">SHARINGAN</div>
+          <div className="picker-logo">CODELINE</div>
           <div className="picker-tagline">Write-through code intelligence</div>
 
           <div className="picker-divider" />
@@ -396,7 +396,7 @@ export const App: React.FC = () => {
           )}
 
           <div className="picker-hint">
-            Paste the absolute path to any local repository. Sharingan will
+            Paste the absolute path to any local repository. Codeline will
             index it and render the symbol graph.
           </div>
 
@@ -439,7 +439,7 @@ export const App: React.FC = () => {
       }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           <h1 style={{ fontSize: '1.4rem', fontWeight: 200, letterSpacing: '14px', margin: 0, color: 'var(--quantum-white)', textShadow: 'var(--glow-white)' }}>
-            SHARINGAN
+            CODELINE
           </h1>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div style={{ width: '4px', height: '4px', background: 'var(--quantum-gold)', borderRadius: '50%', boxShadow: 'var(--glow-gold)' }} />

@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sharingan::{EdgeKind, Index, Mask, SymbolKind};
+use codeline::{EdgeKind, Index, Mask, SymbolKind};
 
 fn fixture(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("sharingan-tests")
+        .join("codeline-tests")
         .join(format!("skel-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -411,11 +411,11 @@ fn outline_and_map_show_the_boxes() {
 
 /// Incremental-vs-rebuild parity on a real codebase. Mutates the directory
 /// it is pointed at, so only ever run it on a scratch copy:
-/// `SHARINGAN_PARITY_DIR=/tmp/copy cargo test --release -- --ignored parity`
+/// `CODELINE_PARITY_DIR=/tmp/copy cargo test --release -- --ignored parity`
 #[test]
 #[ignore]
 fn parity_on_a_real_repo_copy() {
-    let Ok(dir) = std::env::var("SHARINGAN_PARITY_DIR") else { return };
+    let Ok(dir) = std::env::var("CODELINE_PARITY_DIR") else { return };
     let root = PathBuf::from(dir);
     let mut index = Index::build(&root).unwrap();
     let mut files: Vec<String> = index
@@ -535,7 +535,7 @@ fn warm_start_restores_every_body_exactly() {
         assert_eq!(m.body, n.body, "body of {}", n.id);
         assert_eq!(m.content_hash, n.content_hash, "hash of {}", n.id);
     }
-    assert!(fs::metadata(root.join(".sharingan/index.json")).unwrap().len() > 0);
+    assert!(fs::metadata(root.join(".codeline/index.json")).unwrap().len() > 0);
 }
 
 #[test]
@@ -609,18 +609,18 @@ fn init_is_idempotent_and_stats_reads_the_log() {
     let root = fixture("init");
     write(&root, ".mcp.json", "{\"mcpServers\": {\"other\": {\"command\": \"x\"}}}");
     write(&root, "CLAUDE.md", "# Project\n");
-    sharingan::usage::init(&root, true, true).unwrap();
-    sharingan::usage::init(&root, true, true).unwrap();
+    codeline::usage::init(&root, true, true).unwrap();
+    codeline::usage::init(&root, true, true).unwrap();
     let cfg: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join(".mcp.json")).unwrap()).unwrap();
     assert!(cfg["mcpServers"]["other"].is_object(), "existing servers are kept");
-    assert_eq!(cfg["mcpServers"]["sharingan"]["args"][0], "serve");
+    assert_eq!(cfg["mcpServers"]["codeline"]["args"][0], "serve");
     let md = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
-    assert!(md.starts_with("# Project") && md.matches("sharingan:start").count() == 1);
-    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), ".sharingan/\n");
+    assert!(md.starts_with("# Project") && md.matches("codeline:start").count() == 1);
+    assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), ".codeline/\n");
 
-    sharingan::usage::log(&root, "read", 400, 5, true, Some(8000));
-    sharingan::usage::log(&root, "grep", 100, 3, true, None);
-    let s = sharingan::usage::stats(&root).unwrap();
+    codeline::usage::log(&root, "read", 400, 5, true, Some(8000));
+    codeline::usage::log(&root, "grep", 100, 3, true, None);
+    let s = codeline::usage::stats(&root).unwrap();
     assert!(s.contains("total: 2 calls, ~125 tokens"), "{s}");
     assert!(s.contains("~100 tokens returned vs ~2000 tokens"), "{s}");
 }

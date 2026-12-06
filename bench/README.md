@@ -1,30 +1,30 @@
-# Sharingan benchmark
+# Codeline benchmark
 
 Same tasks, same model, three ways of working: plain file tools (`base`),
-Sharingan only (`sg`), and both (`hybrid`). Every answer and diff is graded
-automatically against keys built with grep, independently of Sharingan.
+Codeline only (`cl`), and both (`hybrid`). Every answer and diff is graded
+automatically against keys built with grep, independently of Codeline.
 
 ## Run it
 
 ```bash
-python3 bench/bench.py prepare <source-repo> /tmp/sgbench base,sg,hybrid
-python3 bench/bench.py prompt /tmp/sgbench t1 sg     # exact prompt for one run
+python3 bench/bench.py prepare <source-repo> /tmp/clbench base,cl,hybrid
+python3 bench/bench.py prompt /tmp/clbench t1 cl     # exact prompt for one run
 ```
 
 Give each prompt to a fresh agent (one task per agent). Run at most two
-Sharingan agents at a time: each `sg.py` call starts its own server process,
+Codeline agents at a time: each `cl.py` call starts its own server process,
 and many at once can exhaust RAM. Record each run in a `runs.txt` line:
 `<task> <condition> <agent-id>`. Then:
 
 ```bash
-python3 bench/bench.py grade /tmp/sgbench runs.txt <transcript-dir>
-python3 bench/summarize.py <transcript-dir> /tmp/sgbench1 /tmp/sgbench2 /tmp/sgbench3   # medians over repeats
+python3 bench/bench.py grade /tmp/clbench runs.txt <transcript-dir>
+python3 bench/summarize.py <transcript-dir> /tmp/clbench1 /tmp/clbench2 /tmp/clbench3   # medians over repeats
 ```
 
 Published results:
 - [results-hard.md](results-hard.md): correctness on 18 hard tasks (CTFd and the
   CPython standard library), 108 runs. Task files: `tasks-hard.json`,
-  `tasks-stdlib.json`; select one with `SHARINGAN_TASKS=<file>`.
+  `tasks-stdlib.json`; select one with `CODELINE_TASKS=<file>`.
 - [results.md](results.md): token cost on 8 easier CTFd tasks, 48 runs.
 
 ## Task file fields
@@ -51,7 +51,7 @@ Published results:
 ## Tasks
 
 `bench/tasks.json` holds the CTFd tasks used for the published results.
-Another task file can be used via `$SHARINGAN_TASKS`.
+Another task file can be used via `$CODELINE_TASKS`.
 See `tasks.example.json` for the format:
 
 - `kind: "answer"` — graded by `must_mention` / `must_not_mention` strings in
@@ -62,7 +62,7 @@ See `tasks.example.json` for the format:
 - `setup_patch` — an uncommitted change applied to each clone before the run
   (`{file: [old, new]}`), for tasks about reviewing a change.
 
-Build the answer keys with grep and by reading the code, not with Sharingan.
+Build the answer keys with grep and by reading the code, not with Codeline.
 
-`sg.py <repo> <tool> '<json>'` calls one MCP tool from the shell. `prepare`
-also writes a one-word shim `<repo>.sg` per run, which the prompts use.
+`cl.py <repo> <tool> '<json>'` calls one MCP tool from the shell. `prepare`
+also writes a one-word shim `<repo>.cl` per run, which the prompts use.

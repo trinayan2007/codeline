@@ -35,7 +35,7 @@ fn handle_message(mask: &mut Mask, msg: &Value) -> Option<Value> {
             ok(&id, json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "sharingan", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "codeline", "version": env!("CARGO_PKG_VERSION") }
             }))
         }
         "ping" => ok(&id, json!({})),
@@ -52,7 +52,7 @@ fn handle_message(mask: &mut Mask, msg: &Value) -> Option<Value> {
                 Err(e) => (format!("error: {e}"), true),
             };
             // For code-reading calls, also record the size of the files the
-            // returned nodes belong to; `sharingan stats` reports both.
+            // returned nodes belong to; `codeline stats` reports both.
             let whole = match name {
                 "read" | "context" | "outline" => code_file_bytes(mask, &args),
                 _ => None,
@@ -95,7 +95,7 @@ fn code_file_bytes(mask: &Mask, args: &Value) -> Option<usize> {
 fn open_mask(root: &Path) -> Result<Mask> {
     let mask = Mask::open(root)?;
     eprintln!(
-        "sharingan: mask over {} — {} symbols, {} edges",
+        "codeline: mask over {} — {} symbols, {} edges",
         mask.root().display(),
         mask.index.graph.node_count(),
         mask.index.graph.edge_count()
@@ -139,12 +139,12 @@ pub fn serve_http(root: &Path, port: u16, token: Option<String>) -> Result<()> {
     let mut mask = open_mask(root)?;
     let token = token.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
         let t = netguard::random_token();
-        eprintln!("sharingan: no --token given; generated one for this run:\n  {t}");
+        eprintln!("codeline: no --token given; generated one for this run:\n  {t}");
         t
     });
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .map_err(|e| anyhow::anyhow!("cannot bind 127.0.0.1:{port}: {e}"))?;
-    eprintln!("sharingan: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`)");
+    eprintln!("codeline: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`)");
 
     for mut request in server.incoming_requests() {
         if request.method() != &tiny_http::Method::Post {
