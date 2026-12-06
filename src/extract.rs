@@ -1,13 +1,11 @@
-//! Turn a parsed file into code-bearing symbol nodes + structural edges + raw
-//! call references.
+//! Turns a parsed file into symbol nodes, containment edges, and unresolved
+//! facts (call sites, imports, re-exports, heritage, type bindings).
 //!
-//! The clever bit is deriving *scope* without hand-writing per-language AST
-//! recursion. We run one tags query to collect every definition and every call
-//! site, then reconstruct nesting purely from **span containment**: sort
-//! definitions so parents come first, then walk them with a stack, and each
-//! definition's parent is whatever open definition still encloses it. That gives
-//! us the scope chain that `identity.rs` turns into a stable id — and it works
-//! identically for Python, TS, Rust, or anything you add later.
+//! One tags query collects every definition and reference. Nesting is derived
+//! from span containment: definitions are sorted parents-first and walked with
+//! a stack, and each definition's parent is the innermost open definition that
+//! encloses it. The resulting scope chain is turned into a stable id by
+//! `identity.rs`. No per-language AST traversal is involved.
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +34,9 @@ pub struct RawRef {
     /// For method calls where the receiver is a simple name: `self`, `this`,
     /// `cls`, or a local variable. Lets resolution do receiver-type inference.
     pub receiver: Option<String>,
+    /// Byte offset of the callee's name token itself — exactly where a
+    /// rename must splice (`site_byte` is the start of the whole call).
+    pub name_byte: usize,
 }
 
 /// A heritage fact: `subject` (a class/struct defined in this file) extends or
@@ -54,10 +55,14 @@ pub struct Binding {
     pub var: String,
     pub ctor: String,
     pub site_byte: usize,
+    /// Byte span of the innermost block (or branch) holding the binding;
+    /// `(0, usize::MAX)` at module level. The resolver uses it to tell a
+    /// binding that covers a call site from one in a sibling branch.
+    pub block_start: usize,
+    pub block_end: usize,
 }
 
 /// An import fact: this file binds `name`, optionally from a known module path.
-/// The strongest resolution signal we have short of an LSP.
 #[derive(Debug, Clone)]
 pub struct Import {
     /// The local binding — what call sites in this file actually say.
@@ -68,6 +73,16 @@ pub struct Import {
     /// Raw module text as written (`auth.service`, `./utils`, `crate::graph`,
     /// `.rel`). `None` when the query couldn't see one.
     pub module: Option<String>,
+    /// Start of the import statement — decides which node owns the import
+    /// (usually the file's heading) when it becomes an IMPORTS edge.
+    pub site_byte: usize,
+    /// Byte offset of the imported symbol's name token (`x` in
+    /// `from m import x as y`) — what a rename of that symbol rewrites.
+    /// `None` when the statement names no symbol (Go package imports).
+    pub name_byte: Option<usize>,
+    /// The statement binds the module itself (`import a.b`, a Go package),
+    /// not a symbol inside it.
+    pub whole_module: bool,
 }
 
 /// A re-export fact: this file forwards `name` (or, when `name` is `None`,
@@ -113,7 +128,12 @@ impl FileArtifacts {
 struct RawDef {
     kind: SymbolKind,
     name: String,
+    /// Span start *including* attachments (decorators, doc comments, export).
     start_byte: usize,
+    /// Where the definition node itself starts.
+    decl_byte: usize,
+    /// Declared return type, normalized (see `Node::ret_type`).
+    ret_type: String,
     end_byte: usize,
     start_line: u32,
     end_line: u32,
@@ -124,17 +144,15 @@ struct RawDef {
 }
 
 pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
-    // HTML doesn't fit the "definitions + scope nesting" model at all — a page
-    // isn't a bag of named functions, it's one document. Give it its own path
-    // entirely rather than forcing the generic tags-query machinery to pretend
-    // otherwise (see `extract_html`).
+    // HTML is extracted as a single page node, not through the tags query
+    // (see `extract_html`).
     if lang.name == "html" {
         return extract_html(file, lang, source);
     }
 
     let tree = match parse::parse(lang, source) {
         Some(t) => t,
-        None => return FileArtifacts::empty(),
+        None => return extract_text(file, source),
     };
     let q = lang.tags_query();
     let query = q.as_ref();
@@ -157,6 +175,8 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         }
         let mut name: Option<&str> = None;
         let mut target: Option<&str> = None;
+        let mut name_byte: Option<usize> = None;
+        let mut target_byte: Option<usize> = None;
         let mut module: Option<&str> = None;
         let mut receiver: Option<&str> = None;
         let mut recv_type: Option<&str> = None;
@@ -166,32 +186,40 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         let mut is_method = false;
         let mut is_selfcall = false;
         let mut is_import = false;
+        let mut import_byte = 0usize;
         let mut is_reexport = false;
         let mut extends: Option<&str> = None;
         let mut implements: Option<&str> = None;
-        let mut bind_var: Option<(&str, usize)> = None;
-        let mut bind_field: Option<(&str, usize)> = None;
+        let mut bind_var: Option<(&str, usize, TsNode)> = None;
+        let mut bind_clear: Option<(&str, usize, TsNode)> = None;
+        let mut bind_field: Option<(&str, usize, TsNode)> = None;
+        let mut whole_module = false;
         let mut bind_ctor: Option<&str> = None;
         let mut bind_fn: Option<&str> = None;
+        let mut bind_value: Option<TsNode> = None;
 
         for cap in m.captures {
             // `.as_ref()` with an explicit `&str` target compiles whether
-            // `capture_names()` yields `&[String]` (older tree-sitter) or
-            // `&[&str]` (newer) — the API changed across versions.
+            // `capture_names()` yields `&[String]` or `&[&str]`, which differs
+            // between tree-sitter versions.
             let cname: &str = cap_names[cap.index as usize].as_ref();
             match cname {
-                "name" => name = cap.node.utf8_text(src).ok(),
-                "target" => target = cap.node.utf8_text(src).ok(),
+                "name" => {
+                    name = cap.node.utf8_text(src).ok();
+                    name_byte = Some(cap.node.start_byte());
+                }
+                "target" => {
+                    target = cap.node.utf8_text(src).ok();
+                    target_byte = Some(cap.node.start_byte());
+                }
                 "module" => module = cap.node.utf8_text(src).ok(),
                 "receiver" => {
-                    // Useful receivers: a plain name, the language's self
-                    // reference, or a one-dot field path (`self.repo`) — those
-                    // can match a type binding. Deeper chains stay None.
-                    receiver = cap
-                        .node
-                        .utf8_text(src)
-                        .ok()
-                        .filter(|t| is_simple_receiver(t));
+                    // Only simple receivers (see `is_simple_receiver`) can
+                    // match a type binding; anything else stays None.
+                    receiver = match cap.node.utf8_text(src).ok() {
+                        Some("super()") | Some("super") => Some("super"),
+                        t => t.filter(|t| is_simple_receiver(t)),
+                    };
                 }
                 "ref.call" => call_node = Some(cap.node),
                 "ref.method" => {
@@ -204,7 +232,10 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                     is_method = true;
                     is_selfcall = true;
                 }
-                "ref.import" => is_import = true,
+                "ref.import" => {
+                    is_import = true;
+                    import_byte = cap.node.start_byte();
+                }
                 "ref.reexport" => is_reexport = true,
                 "recv.type" => recv_type = cap.node.utf8_text(src).ok(),
                 "heritage.extends" => extends = cap.node.utf8_text(src).ok(),
@@ -215,16 +246,26 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                         .utf8_text(src)
                         .ok()
                         .filter(|t| is_simple_receiver(t))
-                        .map(|t| (t, cap.node.start_byte()));
+                        .map(|t| (t, cap.node.start_byte(), cap.node));
+                }
+                "bind.clear" => {
+                    bind_clear = cap
+                        .node
+                        .utf8_text(src)
+                        .ok()
+                        .filter(|t| is_simple_receiver(t) && !matches!(*t, "self" | "cls"))
+                        .map(|t| (t, cap.node.start_byte(), cap.node));
                 }
                 "bind.field" => {
                     bind_field = cap
                         .node
                         .utf8_text(src)
                         .ok()
-                        .map(|t| (t, cap.node.start_byte()));
+                        .map(|t| (t, cap.node.start_byte(), cap.node));
                 }
+                "import.whole" => whole_module = true,
                 "bind.ctor" => bind_ctor = cap.node.utf8_text(src).ok(),
+                "bind.value" => bind_value = Some(cap.node),
                 "bind.fn" => bind_fn = cap.node.utf8_text(src).ok(),
                 _ => {
                     if let Some(kind_str) = cname.strip_prefix("def.") {
@@ -248,13 +289,20 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         }
 
         if let (Some(kind), Some(node)) = (def_kind, def_node) {
+            let outer = attached_extent(node, src);
+            let name = match (kind, name) {
+                (SymbolKind::Rule, Some(sel)) => css_rule_name(sel),
+                (_, n) => n.unwrap_or("").to_string(),
+            };
             defs.push(RawDef {
                 kind,
-                name: name.unwrap_or("").to_string(),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                start_line: node.start_position().row as u32,
-                end_line: node.end_position().row as u32,
+                name,
+                start_byte: outer.start_byte,
+                decl_byte: node.start_byte(),
+                ret_type: declared_return_type(node, src),
+                end_byte: outer.end_byte,
+                start_line: outer.start_row,
+                end_line: outer.end_row,
                 synthetic_parent: recv_type.map(str::to_string),
             });
         } else if is_reexport {
@@ -272,6 +320,9 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                     name: n.to_string(),
                     target: target.unwrap_or(n).to_string(),
                     module,
+                    site_byte: import_byte,
+                    name_byte: target_byte.or(name_byte),
+                    whole_module,
                 }),
                 // Go imports bind no symbol — the package binds by its last
                 // path segment, and `pkg.Func()` resolves through it.
@@ -283,6 +334,9 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                                 name: pkg.clone(),
                                 target: pkg,
                                 module: Some(m),
+                                site_byte: import_byte,
+                                name_byte: None,
+                                whole_module: true,
                             });
                         }
                     }
@@ -302,29 +356,60 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                     lang: lang.name,
                     method: is_method,
                     receiver,
+                    name_byte: name_byte.unwrap_or(node.start_byte()),
                 });
             }
-        } else if let (Some((var, site)), Some(ctor)) = (bind_var, bind_ctor) {
+        } else if let Some((var, site, node)) = bind_clear {
+            // A rebinding whose type cannot be read (an untyped parameter, a
+            // loop, tuple or `with … as` target): it hides any outer binding.
+            let (block_start, block_end) = enclosing_block(node);
+            bindings.push(Binding {
+                var: var.to_string(),
+                ctor: "~".to_string(),
+                site_byte: site,
+                block_start,
+                block_end,
+            });
+        } else if let (Some((var, site, node)), None, Some(value)) = (bind_var, bind_ctor, bind_value) {
+            // Every assignment: the type it gives the name, derived from the
+            // value (`~` marks derived — an explicit annotation or constructor
+            // at the same site wins); `~` alone means "type now unknown", so a
+            // reassignment never leaves a stale type behind.
+            let (block_start, block_end) = enclosing_block(node);
+            bindings.push(Binding {
+                var: var.to_string(),
+                ctor: format!("~{}", derive_type_source(value, src)),
+                site_byte: site,
+                block_start,
+                block_end,
+            });
+        } else if let (Some((var, site, node)), Some(ctor)) = (bind_var, bind_ctor) {
             // Rust's `Type::new()` pattern captures the fn name; only accept
             // conventional constructors there. Other languages have no bind.fn.
             if bind_fn.map_or(true, |f| f == "new") {
+                let (block_start, block_end) = enclosing_block(node);
                 bindings.push(Binding {
                     var: var.to_string(),
                     ctor: ctor.to_string(),
                     site_byte: site,
+                    block_start,
+                    block_end,
                 });
             }
-        } else if let (Some((field, site)), Some(ctor)) = (bind_field, bind_ctor) {
+        } else if let (Some((field, site, node)), Some(ctor)) = (bind_field, bind_ctor) {
             // Class/struct field annotations type the receiver path the way
             // call sites spell it: `self.repo` / `this.repo`.
             let prefix = match lang.name {
                 "javascript" | "typescript" | "tsx" | "java" => "this",
                 _ => "self",
             };
+            let (block_start, block_end) = enclosing_block(node);
             bindings.push(Binding {
                 var: format!("{prefix}.{field}"),
                 ctor: ctor.to_string(),
                 site_byte: site,
+                block_start,
+                block_end,
             });
             // Java (and Go struct fields) are used bare: `repo.find()`, not
             // `this.repo.find()` — bind the plain name too.
@@ -333,10 +418,18 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
                     var: field.to_string(),
                     ctor: ctor.to_string(),
                     site_byte: site,
+                    block_start,
+                    block_end,
                 });
             }
         }
     }
+
+    // A call matched both as a bare call and as a method call (Rust
+    // `Type::f()`): keep the method form, which carries the receiver.
+    let method_sites: HashSet<(usize, usize)> =
+        refs.iter().filter(|r| r.method).map(|r| (r.site_byte, r.name_byte)).collect();
+    refs.retain(|r| r.method || !method_sites.contains(&(r.site_byte, r.name_byte)));
 
     // Aliased imports also match the plain (no-alias) pattern, minting a bogus
     // fact that binds the *original* name. Drop those shadows.
@@ -352,28 +445,20 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     defs.retain(|d| !d.name.is_empty());
     // Parents before children: earlier start first, and on a tie the larger
     // (enclosing) span first. This makes the containment stack below correct.
+    // On a tie, the more specific kind sorts first so dedup keeps it: a
+    // declarator captured both as a constant and as an arrow function is a
+    // function; a Go `type X struct{}` is a struct, not a type alias.
     defs.sort_by(|a, b| {
         a.start_byte
             .cmp(&b.start_byte)
             .then(b.end_byte.cmp(&a.end_byte))
+            .then(generic_rank(a.kind).cmp(&generic_rank(b.kind)))
     });
     // Guard against a def node matching two query patterns: a duplicate would
     // mint a ghost `$1` sibling. Duplicates are adjacent after the sort.
     defs.dedup_by(|a, b| a.start_byte == b.start_byte && a.end_byte == b.end_byte);
 
     let n = defs.len();
-    if n == 0 {
-        return FileArtifacts {
-            nodes: Vec::new(),
-            contains: Vec::new(),
-            refs,
-            imports,
-            heritage,
-            bindings,
-            reexports,
-            style_refs: Vec::new(),
-        };
-    }
 
     // --- Pass 2: nesting via a containment stack. ---
     let mut parent_of: Vec<Option<usize>> = vec![None; n];
@@ -439,12 +524,14 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     }
 
     // --- Pass 4: materialize nodes (with their code) + containment edges. ---
-    let mut nodes = Vec::with_capacity(n);
+    let mut nodes = Vec::with_capacity(n + 3);
     let mut contains = Vec::new();
     for i in 0..n {
         let d = &defs[i];
         let body = source.get(d.start_byte..d.end_byte).unwrap_or("").to_string();
-        let signature = first_line(&body);
+        // The signature is the declaration line, not a decorator or doc
+        // comment that now leads the body.
+        let signature = first_line(source.get(d.decl_byte..d.end_byte).unwrap_or(""));
         let content_hash = hashing::hash_bytes(body.as_bytes());
 
         nodes.push(Node {
@@ -460,6 +547,8 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
             },
             signature,
             body,
+            decl_byte: d.decl_byte,
+            ret_type: d.ret_type.clone(),
             content_hash,
             lang: lang.name,
         });
@@ -469,27 +558,569 @@ pub fn extract(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         }
     }
 
+    // --- Pass 5: the code no symbol owns — heading + loose regions — and the
+    //     File box everything top-level sits in. ---
+    let top: Vec<TopItem> = (0..n)
+        .filter(|&i| parent_of[i].is_none())
+        .map(|i| TopItem {
+            start: defs[i].start_byte,
+            end: defs[i].end_byte,
+            anchor: ids[i].split_once('#').map_or("", |(_, c)| c).replace('/', "."),
+            id: ids[i].clone(),
+        })
+        .collect();
+    let (regions, top_order) = build_regions(file, lang, source, tree.root_node(), &top);
+    let file_node = file_node(file, lang.name, source, false);
+    for id in &top_order {
+        contains.push((file_node.id.clone(), id.clone()));
+    }
+    nodes.extend(regions);
+    nodes.push(file_node);
+
     FileArtifacts { nodes, contains, refs, imports, heritage, bindings, reexports, style_refs: Vec::new() }
 }
 
-/// HTML's whole model: one node for the page (it's a document, not a bag of
-/// functions), plus two kinds of *real* cross-language edges gathered by
-/// walking every attribute once:
-///   - `class="x y"` / `id="z"` → style references, resolved against CSS
-///     `Rule` nodes repo-wide by `resolve::resolve_style_refs` (every match
-///     kept, since unlike a function call, several CSS rules legitimately
-///     apply to the same element at once).
-///   - recognized event-handler attributes (`onclick="handleClick()"`, …) →
-///     an ordinary `RawRef` call site, resolved through the exact same
-///     resolution rules as any other call. This only catches the common
-///     `name(...)` shape in the attribute text — it does not parse arbitrary
-///     JS expressions, and inline `<script>` bodies and `<script src>` are
-///     not followed at all (that's real sub-language embedding, out of
-///     scope for this pass).
+/// A top-level definition, as seen by the region builder.
+struct TopItem {
+    start: usize,
+    end: usize,
+    /// The id's scope chain, `/` flattened to `.` — what a following loose
+    /// region is named after (`loose:after:fn:run`).
+    anchor: String,
+    id: SymbolId,
+}
+
+/// A definition's full extent once its attachments are counted.
+struct Extent {
+    start_byte: usize,
+    end_byte: usize,
+    start_row: u32,
+    end_row: u32,
+}
+
+/// Grow a definition node to include what belongs to it but sits outside the
+/// node itself, so editing or deleting the symbol moves them together:
+///   * wrappers that exist only to modify it — Python `decorated_definition`,
+///     JS/TS `export` / `export default`, and the `const x = () => …;`
+///     declaration around a single arrow-function declarator;
+///   * attachments directly above it with no blank line between — comments
+///     (doc comments), TS decorators, Rust `#[...]` attributes, Java
+///     annotations that the grammar left as siblings.
+fn attached_extent(node: TsNode, src: &[u8]) -> Extent {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        let only_modifiers = |p: TsNode| -> bool {
+            (0..p.named_child_count())
+                .filter_map(|i| p.named_child(i))
+                .all(|c| c.id() == cur.id() || matches!(c.kind(), "decorator" | "comment"))
+        };
+        let wraps = match p.kind() {
+            "decorated_definition" => true,
+            "export_statement" => only_modifiers(p),
+            "lexical_declaration" | "variable_declaration" => p.named_child_count() == 1,
+            _ => false,
+        };
+        if !wraps {
+            break;
+        }
+        cur = p;
+    }
+
+    let mut start = cur.start_byte();
+    let mut start_row = cur.start_position().row;
+    let mut sib = cur.prev_sibling();
+    while let Some(s) = sib {
+        let kind = s.kind();
+        let comment = is_comment_kind(kind);
+        let attachment = comment
+            || matches!(kind, "decorator" | "attribute_item" | "annotation" | "marker_annotation");
+        if !attachment {
+            break;
+        }
+        // Directly above (or on the same line): a blank line breaks the bond.
+        if s.end_position().row + 1 < start_row {
+            break;
+        }
+        if comment {
+            let text = s.utf8_text(src).unwrap_or("");
+            // Inner docs (`//!`, `/*!`) document the enclosing module.
+            if text.starts_with("//!") || text.starts_with("/*!") {
+                break;
+            }
+            // A trailing comment on the previous statement's line isn't ours.
+            if let Some(before) = s.prev_sibling() {
+                if before.end_position().row == s.start_position().row {
+                    break;
+                }
+            }
+        }
+        start = s.start_byte();
+        start_row = s.start_position().row;
+        sib = s.prev_sibling();
+    }
+
+    Extent {
+        start_byte: start,
+        end_byte: cur.end_byte(),
+        start_row: start_row as u32,
+        end_row: cur.end_position().row as u32,
+    }
+}
+
+/// A CSS rule's name: the first class or id in its first selector, else the
+/// selector text itself. Class/id names are what HTML `class=`/`id=` match.
+fn css_rule_name(selector: &str) -> String {
+    let bytes = selector.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' || b == b'#' {
+            let rest = &selector[i + 1..];
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return rest[..end].to_string();
+            }
+        }
+    }
+    selector.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Catch-all kinds lose ties to specific ones (lower = preferred).
+fn generic_rank(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Constant | SymbolKind::TypeAlias => 1,
+        _ => 0,
+    }
+}
+
+/// What an assigned value says about its type, as a resolvable source:
+/// `Foo(..)` / `new Foo()` / `foo()` → `Foo` / `foo` (a class, or a function
+/// whose declared return type the resolver reads), `Foo.make()` /
+/// `Foo::open()?` → `Foo.make`, `self.load()` → `self.load`, SQLAlchemy
+/// `User.query….get/first(..)` and `db.session.get(User, ..)` → `User`.
+/// Anything else → empty (the name's type becomes unknown).
+fn derive_type_source(value: TsNode, src: &[u8]) -> String {
+    let mut v = value;
+    // unwrap `await x`, `x?`, `(x)`
+    for _ in 0..3 {
+        match v.kind() {
+            "await" | "await_expression" | "try_expression" | "parenthesized_expression" => {
+                match v.named_child(0) {
+                    Some(inner) => v = inner,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    let text = |n: TsNode| n.utf8_text(src).unwrap_or("").to_string();
+    match v.kind() {
+        "new_expression" | "object_creation_expression" => v
+            .child_by_field_name("constructor")
+            .or_else(|| v.child_by_field_name("type"))
+            .map(text)
+            .filter(|t| t.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .unwrap_or_default(),
+        "call" | "call_expression" => {
+            let Some(func) = v.child_by_field_name("function") else { return String::new() };
+            let f = text(func);
+            let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+            if ident(&f) {
+                return f;
+            }
+            // SQLAlchemy: Model.query.<chain>.get/first/one(...) returns a Model
+            if let Some((model, rest)) = f.split_once(".query.") {
+                let last = rest.rsplit('.').next().unwrap_or("");
+                if ident(model)
+                    && model.chars().next().map_or(false, char::is_uppercase)
+                    && matches!(last, "get" | "get_or_404" | "first" | "first_or_404" | "one" | "one_or_none")
+                {
+                    return model.to_string();
+                }
+            }
+            if f == "db.session.get" {
+                if let Some(first) = v.child_by_field_name("arguments").and_then(|a| a.named_child(0)) {
+                    let t = text(first);
+                    if ident(&t) {
+                        return t;
+                    }
+                }
+            }
+            let parts: Vec<&str> = f.split(|c| c == '.' || c == ':').filter(|p| !p.is_empty()).collect();
+            if let [recv, method] = parts.as_slice() {
+                if ident(recv) && ident(method) {
+                    return format!("{recv}.{method}");
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+/// The declared return type of a function/method definition node, reduced to
+/// a single type name, or empty. Reads the grammar's return-type field
+/// (Python/TS/Rust `return_type`, Go `result`, Java/C `type`); for
+/// `const f = (): T => …` it looks inside the arrow function.
+fn declared_return_type(def: TsNode, src: &[u8]) -> String {
+    let field = |n: TsNode| -> Option<String> {
+        ["return_type", "result"]
+            .iter()
+            .find_map(|f| n.child_by_field_name(f))
+            .or_else(|| match n.kind() {
+                "method_declaration" | "function_definition" if n.child_by_field_name("type").is_some() => {
+                    n.child_by_field_name("type")
+                }
+                _ => None,
+            })
+            .and_then(|t| t.utf8_text(src).ok())
+            .map(str::to_string)
+    };
+    let raw = field(def).or_else(|| {
+        def.child_by_field_name("value")
+            .filter(|v| matches!(v.kind(), "arrow_function" | "function_expression" | "function"))
+            .and_then(field)
+    });
+    raw.map(|t| normalize_type(&t)).unwrap_or_default()
+}
+
+/// `-> Optional[User]`, `: Promise<User>`, `Result<Graph, E>`, `*User`,
+/// `&'a mut Index`, `"User"` → the one type name inside; empty when the type
+/// is a collection, a union, or anything that isn't one plain name.
+pub fn normalize_type(t: &str) -> String {
+    let mut s = t.trim().trim_start_matches("->").trim_start_matches(':').trim().to_string();
+    for _ in 0..4 {
+        let trimmed = s
+            .trim()
+            .trim_start_matches('&')
+            .trim_start_matches('*')
+            .trim_start_matches("mut ")
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        let trimmed = match trimmed.strip_prefix('\'') {
+            // a Rust lifetime: `&'a T`
+            Some(rest) => rest.splitn(2, ' ').nth(1).unwrap_or("").to_string(),
+            None => trimmed,
+        };
+        let mut next = trimmed.clone();
+        for wrapper in ["Optional[", "Option<", "Result<", "Box<", "Arc<", "Rc<", "Promise<", "Awaitable[", "Ref<", "RefMut<"] {
+            if let Some(inner) = trimmed.strip_prefix(wrapper) {
+                let close = if wrapper.ends_with('[') { ']' } else { '>' };
+                let inner = inner.strip_suffix(close).unwrap_or(inner);
+                // first type argument only (`Result<T, E>` → `T`)
+                let mut depth = 0;
+                let mut end = inner.len();
+                for (i, c) in inner.char_indices() {
+                    match c {
+                        '<' | '[' | '(' => depth += 1,
+                        '>' | ']' | ')' => depth -= 1,
+                        ',' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                next = inner[..end].to_string();
+                break;
+            }
+        }
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    let s = s.trim().trim_end_matches(" | None").trim();
+    let last = s.rsplit(|c| c == '.' || c == ':').next().unwrap_or(s);
+    if !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_') && last.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') {
+        last.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Node kinds that open a block or branch for binding scope purposes.
+const BLOCK_KINDS: &[&str] = &[
+    "block",
+    "statement_block",
+    "if_statement",
+    "else_clause",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "switch_case",
+    "switch_default",
+    "switch_block_statement_group",
+    "switch_rule",
+    "expression_case",
+    "type_case",
+    "default_case",
+    "communication_case",
+    "match_arm",
+    "case_clause",
+];
+
+/// The byte span of the innermost block or branch containing `node`, or
+/// `(0, usize::MAX)` when there is none (module level).
+fn enclosing_block(node: TsNode) -> (usize, usize) {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if BLOCK_KINDS.contains(&p.kind()) {
+            return (p.start_byte(), p.end_byte());
+        }
+        cur = p.parent();
+    }
+    (0, usize::MAX)
+}
+
+fn is_comment_kind(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+/// Does this top-level syntax unit belong in a file's heading — the imports /
+/// package / include block, plus docstrings, directives and comments around
+/// it? Anything else at top level is loose code.
+fn is_heading_unit(lang: &str, node: TsNode, src: &[u8]) -> bool {
+    let kind = node.kind();
+    if is_comment_kind(kind) {
+        return true;
+    }
+    let text = node.utf8_text(src).unwrap_or("");
+    // A bare string statement: a docstring or a directive like "use strict".
+    let is_string_stmt = || {
+        kind == "expression_statement" && text.trim_start().starts_with(['"', '\''])
+    };
+    match lang {
+        "python" => {
+            matches!(kind, "import_statement" | "import_from_statement" | "future_import_statement")
+                || is_string_stmt()
+        }
+        "javascript" | "typescript" | "tsx" => {
+            matches!(kind, "import_statement" | "hash_bang_line") || is_string_stmt()
+        }
+        "rust" => matches!(
+            kind,
+            "use_declaration" | "extern_crate_declaration" | "inner_attribute_item"
+        ),
+        "go" => matches!(kind, "package_clause" | "import_declaration"),
+        "java" => matches!(kind, "package_declaration" | "import_declaration"),
+        "c" => match kind {
+            "preproc_include" | "preproc_call" => true,
+            // Include guard: `#ifndef X` / `#define X` with no value.
+            "#ifndef" | "#ifdef" => true,
+            "preproc_def" => node.child_by_field_name("value").is_none(),
+            "identifier" => node
+                .parent()
+                .map_or(false, |p| matches!(p.kind(), "preproc_ifdef" | "preproc_ifndef")),
+            _ => false,
+        },
+        "css" => matches!(kind, "import_statement" | "charset_statement"),
+        _ => false,
+    }
+}
+
+/// Collect the maximal syntax units lying entirely inside `[lo, hi)`,
+/// descending into any node that straddles the boundary (a C include guard
+/// wrapping the whole file, a class whose methods were extracted but whose
+/// braces were not).
+fn units_in<'t>(node: TsNode<'t>, lo: usize, hi: usize, out: &mut Vec<(usize, usize, TsNode<'t>)>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let (cs, ce) = (child.start_byte(), child.end_byte());
+        if ce <= lo || cs >= hi || cs == ce {
+            continue;
+        }
+        if cs >= lo && ce <= hi {
+            out.push((cs, ce, child));
+        } else if child.child_count() > 0 {
+            units_in(child, lo, hi, out);
+        } else {
+            out.push((cs.max(lo), ce.min(hi), child));
+        }
+    }
+}
+
+/// Partition everything outside the top-level definitions into one heading
+/// (the leading run of heading units) and one loose region per remaining
+/// stretch between definitions. Whitespace separates regions and belongs to
+/// none. Returns the region nodes and every top-level id in file order.
+fn build_regions(
+    file: &str,
+    lang: &Lang,
+    source: &str,
+    root: TsNode,
+    top: &[TopItem],
+) -> (Vec<Node>, Vec<SymbolId>) {
+    let src = source.as_bytes();
+    let mut items: Vec<&TopItem> = top.iter().collect();
+    items.sort_by_key(|t| t.start);
+
+    // Gaps between definitions, in order, each tagged with what precedes it.
+    let mut gaps: Vec<(usize, usize, Option<usize>)> = Vec::new(); // (lo, hi, prev item)
+    let mut pos = 0usize;
+    for (k, it) in items.iter().enumerate() {
+        if it.start > pos {
+            gaps.push((pos, it.start, if k == 0 { None } else { Some(k - 1) }));
+        }
+        pos = pos.max(it.end);
+    }
+    if pos < src.len() {
+        gaps.push((pos, src.len(), if items.is_empty() { None } else { Some(items.len() - 1) }));
+    }
+
+    let mut regions: Vec<Node> = Vec::new();
+    // (start byte, id) of every top-level element, for file-order output.
+    let mut order: Vec<(usize, SymbolId)> = items.iter().map(|t| (t.start, t.id.clone())).collect();
+    let mut have_heading = false;
+
+    for (gi, &(lo, hi, prev)) in gaps.iter().enumerate() {
+        let mut units = Vec::new();
+        units_in(root, lo, hi, &mut units);
+        // Some grammars (Go) make statement-ending newlines real tokens;
+        // whitespace is never a unit, it only separates them.
+        units.retain(|u| src[u.0..u.1].iter().any(|b| !b.is_ascii_whitespace()));
+        units.sort_by_key(|u| u.0);
+        // Leading/trailing whitespace the grammar didn't wrap is not a unit,
+        // so empty gaps simply produce nothing.
+        if units.is_empty() {
+            continue;
+        }
+
+        let mut rest = &units[..];
+        if gi == 0 && prev.is_none() {
+            let lead = units
+                .iter()
+                .take_while(|u| is_heading_unit(lang.name, u.2, src))
+                .count();
+            if lead > 0 {
+                let (s, e) = (units[0].0, units[lead - 1].1);
+                let id = format!("{file}#heading");
+                regions.push(region_node(&id, SymbolKind::Heading, "heading", file, lang, source, s, e));
+                order.push((s, id));
+                have_heading = true;
+                rest = &units[lead..];
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
+
+        let (s, e) = (rest[0].0, rest[rest.len() - 1].1);
+        let anchor = match prev {
+            Some(k) => format!("after:{}", items[k].anchor),
+            None if have_heading => "after:heading".to_string(),
+            None => "top".to_string(),
+        };
+        let id = format!("{file}#loose:{anchor}");
+        regions.push(region_node(&id, SymbolKind::Loose, "loose", file, lang, source, s, e));
+        order.push((s, id));
+    }
+
+    order.sort();
+    (regions, order.into_iter().map(|(_, id)| id).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn region_node(
+    id: &str,
+    kind: SymbolKind,
+    name: &str,
+    file: &str,
+    lang: &Lang,
+    source: &str,
+    start: usize,
+    end: usize,
+) -> Node {
+    let body = source.get(start..end).unwrap_or("").to_string();
+    let signature = first_line(body.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
+    Node {
+        id: id.to_string(),
+        kind,
+        name: name.to_string(),
+        file: file.to_string(),
+        span: Span {
+            start_byte: start,
+            end_byte: end,
+            start_line: line_of(source, start),
+            end_line: line_of(source, end.saturating_sub(1).max(start)),
+        },
+        signature,
+        content_hash: hashing::hash_bytes(body.as_bytes()),
+        body,
+        decl_byte: start,
+        ret_type: String::new(),
+        lang: lang.name,
+    }
+}
+
+/// 0-based line number of a byte offset.
+fn line_of(source: &str, byte: usize) -> u32 {
+    let b = byte.min(source.len());
+    source.as_bytes()[..b].iter().filter(|&&c| c == b'\n').count() as u32
+}
+
+/// The File box. A parsed file is a pure container — its text lives in its
+/// children — so `body` stays empty and only the whole-file hash is kept.
+/// With `carries_text`, the node instead holds the whole text as its body
+/// (used for files that are not parsed).
+pub fn file_node(file: &str, lang: &'static str, source: &str, carries_text: bool) -> Node {
+    let name = file.rsplit('/').next().unwrap_or(file).to_string();
+    let lines = source.lines().count();
+    let signature = if carries_text {
+        first_line(source.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
+    } else {
+        format!("{lang} file, {lines} lines")
+    };
+    Node {
+        id: file.to_string(),
+        kind: SymbolKind::File,
+        name,
+        file: file.to_string(),
+        span: Span {
+            start_byte: 0,
+            end_byte: source.len(),
+            start_line: 0,
+            end_line: line_of(source, source.len().saturating_sub(1)),
+        },
+        signature,
+        content_hash: hashing::hash_bytes(source.as_bytes()),
+        body: if carries_text { source.to_string() } else { String::new() },
+        decl_byte: 0,
+        ret_type: String::new(),
+        lang,
+    }
+}
+
+/// Text files without a grammar, and files that fail to parse, become a single
+/// File node whose body is the whole text.
+pub fn extract_text(file: &str, source: &str) -> FileArtifacts {
+    let mut art = FileArtifacts::empty();
+    art.nodes.push(file_node(file, crate::lang::TEXT_LANG, source, true));
+    art
+}
+
+/// Binary or oversized files: present in the skeleton, content not loaded.
+pub fn extract_opaque(file: &str, size: u64) -> FileArtifacts {
+    let mut node = file_node(file, crate::lang::OPAQUE_LANG, "", false);
+    node.signature = format!("binary or large file, {size} bytes (content not loaded)");
+    let mut art = FileArtifacts::empty();
+    art.nodes.push(node);
+    art
+}
+
+/// Extracts an HTML file as one Module node for the page inside its File node,
+/// plus references gathered from attributes:
+///   - `class="x y"` / `id="z"` tokens become `style_refs`, resolved against
+///     CSS `Rule` nodes by `resolve::resolve_style_refs`.
+///   - known event-handler attributes (`onclick="handleClick()"`, ...) become
+///     ordinary `RawRef` call sites. Only the leading `name(...)` shape is
+///     recognized; `<script>` bodies and `<script src>` are not followed.
 fn extract_html(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     let tree = match parse::parse(lang, source) {
         Some(t) => t,
-        None => return FileArtifacts::empty(),
+        None => return extract_text(file, source),
     };
     let src = source.as_bytes();
     let root = tree.root_node();
@@ -516,6 +1147,8 @@ fn extract_html(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
         },
         signature: first_line(&body),
         body,
+        decl_byte: root.start_byte(),
+        ret_type: String::new(),
         content_hash,
         lang: lang.name,
     };
@@ -526,9 +1159,11 @@ fn extract_html(file: &str, lang: &Lang, source: &str) -> FileArtifacts {
     style_refs.sort();
     style_refs.dedup();
 
+    let file_box = file_node(file, lang.name, source, false);
+    let contains = vec![(file_box.id.clone(), page_node.id.clone())];
     FileArtifacts {
-        nodes: vec![page_node],
-        contains: Vec::new(),
+        nodes: vec![page_node, file_box],
+        contains,
         refs,
         imports: Vec::new(),
         heritage: Vec::new(),
@@ -545,10 +1180,8 @@ const HTML_EVENT_ATTRS: &[&str] = &[
     "onmouseenter", "onmouseleave", "onfocus", "onblur",
 ];
 
-/// Walk every `attribute` node in the tree once (no tags-query here — HTML
-/// attribute matching needs the *name* of the attribute to decide what the
-/// *value* means, which only a predicate could express awkwardly, and the
-/// value then needs light parsing, not just a capture).
+/// Recursively visits every `attribute` node, collecting `class`/`id` tokens
+/// into `style_refs` and event-handler calls into `refs`.
 fn walk_html_attrs(
     node: TsNode,
     src: &[u8],
@@ -592,6 +1225,7 @@ fn walk_html_attrs(
                             lang: lang_name,
                             method: false,
                             receiver: None,
+                            name_byte: value_byte + value.len() - value.trim_start().len(),
                         });
                     }
                 }
@@ -605,11 +1239,8 @@ fn walk_html_attrs(
     }
 }
 
-/// Pull `handleClick` out of `"handleClick()"`, `"return handleClick()"`, or
-/// `"javascript:handleClick()"` — the common shapes inline handlers use.
-/// Anything fancier (arrow functions, multiple statements) is beyond "light
-/// parsing of an attribute string" and is deliberately left unresolved rather
-/// than guessed at.
+/// Returns `handleClick` for `"handleClick()"`, `"return handleClick()"`, or
+/// `"javascript:handleClick()"`. Any other shape returns `None`.
 fn leading_call_identifier(attr_value: &str) -> Option<String> {
     let s = attr_value
         .trim()
@@ -623,11 +1254,9 @@ fn leading_call_identifier(attr_value: &str) -> Option<String> {
     Some(s[..end].to_string())
 }
 
-/// Evaluate a match's `#eq?`/`#not-eq?` text predicates (the only ones any
-/// `.scm` file here uses — e.g. HTML's "this attribute's name is literally
-/// `id`", which no amount of grammar structure alone can express, since
-/// `id="x"` and `class="x"` are shaped identically). Unknown predicates are
-/// left unenforced rather than silently dropping every match.
+/// Evaluates a match's `#eq?`/`#not-eq?` text predicates, the only ones the
+/// `.scm` queries use. Other predicates, and ones without exactly two
+/// arguments, are ignored rather than failing the match.
 fn predicates_satisfied(query: &Query, pattern_index: usize, m: &QueryMatch, src: &[u8]) -> bool {
     let text_of = |arg: &QueryPredicateArg| -> Option<String> {
         match arg {
@@ -657,20 +1286,20 @@ fn predicates_satisfied(query: &Query, pattern_index: usize, m: &QueryMatch, src
     true
 }
 
-/// A receiver/binding path we can type: a bare identifier, `self`/`this`, or a
-/// one-dot field access like `self.repo`. Deeper chains are beyond us (LSP
-/// territory), so they fall back to capped name matching.
+/// Whether a receiver or binding path is simple enough to type: a non-empty
+/// identifier or dotted path (`self.repo`) of at most 48 characters and four
+/// dots, with no leading or trailing dot.
 fn is_simple_receiver(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 48
         && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-        && t.chars().filter(|c| *c == '.').count() <= 1
+        && t.chars().filter(|c| *c == '.').count() <= 4
         && !t.starts_with('.')
         && !t.ends_with('.')
 }
 
-/// The first line of a definition, trimmed and length-capped — a cheap
-/// signature the agent can read without pulling the whole body.
+/// The first line of `body` with trailing whitespace removed, capped at 200
+/// characters (an ellipsis marks truncation). Used as a node's signature.
 fn first_line(body: &str) -> String {
     let line = body.lines().next().unwrap_or("").trim_end();
     let truncated: String = line.chars().take(200).collect();

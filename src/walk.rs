@@ -1,23 +1,20 @@
 //! File discovery.
 //!
-//! Uses the `ignore` crate (ripgrep's walker) so we get `.gitignore`,
-//! `.ignore`, hidden-file, and global-gitignore handling for free, in parallel.
-//! We only surface files whose extension a language in the registry recognises,
-//! and we cap file size so a checked-in minified bundle or generated blob can't
-//! stall a worker.
+//! Walks the repo with the `ignore` crate, honoring `.gitignore`, `.ignore`,
+//! hidden-file, and global-gitignore rules. Returns every file, not only those
+//! with a grammar, with its size so callers can skip files over `MAX_FILE_BYTES`.
 
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
-use crate::lang;
 
-/// Skip files larger than this (bytes). Real source is essentially never this
-/// big; anything larger is generated/minified and not worth parsing.
+/// Files larger than this (bytes) are not read: they get a File node with no
+/// content.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 
-/// A file we intend to index, with its repo-relative, forward-slashed path and
-/// the stat data the mtime fast-path compares against.
+/// A discovered file: absolute path, repo-relative forward-slashed path, and
+/// stat data used to skip unchanged files on refresh.
 pub struct Discovered {
     pub abs_path: PathBuf,
     pub rel_path: String,
@@ -26,33 +23,30 @@ pub struct Discovered {
     pub size: u64,
 }
 
-/// Walk `root`, returning every indexable file. Respects ignore files.
+/// Walk `root` sequentially, returning every non-ignored regular file.
 pub fn walk(root: &Path) -> Vec<Discovered> {
     let mut out = Vec::new();
 
     let walker = WalkBuilder::new(root)
         .standard_filters(true) // .gitignore, .ignore, hidden, parents
         .git_global(true)
-        // Honor .gitignore even when the directory isn't a git repo yet —
-        // otherwise a fresh project's target//node_modules would get indexed.
+        // Apply .gitignore even when the directory is not a git repository.
         .require_git(false)
         .build();
 
     for entry in walker.flatten() {
         let path = entry.path();
 
-        // Directories and symlinks-to-dirs: skip; the walker descends anyway.
+        // Only regular files; the walker descends into directories itself.
         if !entry.file_type().map_or(false, |t| t.is_file()) {
             continue;
         }
-        if lang::detect(path).is_none() {
+        // Skip temp files from Sharingan's atomic writes.
+        if path.extension().map_or(false, |e| e == "sharingan-tmp") {
             continue;
         }
         let (mtime_ns, size) = match entry.metadata() {
             Ok(meta) => {
-                if meta.len() > MAX_FILE_BYTES {
-                    continue;
-                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -75,11 +69,33 @@ pub fn walk(root: &Path) -> Vec<Discovered> {
     out
 }
 
-/// Repo-relative path with forward slashes, so ids are identical on Windows and
-/// Unix. This normalization is load-bearing: `SymbolId`s embed the path.
+/// Repo-relative path with forward slashes. `SymbolId`s embed this path, so it
+/// must be identical on Windows and Unix.
 pub fn rel_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// Directory names that hold vendored or generated code.
+pub const VENDOR_DIRS: &[&str] = &[
+    "node_modules", "vendor", "vendors", "third_party", "third-party", "bower_components",
+    "dist", "bundles", "external", "extern",
+];
+
+/// Vendored or generated: under a vendor-style dir, a `.min.` file, or
+/// minified content (average line over 300 bytes). Such files get a skeleton
+/// node but are not parsed into symbols.
+pub fn is_vendored(rel: &str, bytes: Option<&[u8]>) -> bool {
+    if rel.split('/').any(|seg| VENDOR_DIRS.contains(&seg)) || rel.contains(".min.") {
+        return true;
+    }
+    match bytes {
+        Some(b) if b.len() > 2000 => {
+            let lines = b.iter().filter(|&&c| c == b'\n').count() + 1;
+            b.len() / lines > 300
+        }
+        _ => false,
+    }
 }

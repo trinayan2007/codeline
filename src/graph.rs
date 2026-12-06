@@ -1,10 +1,7 @@
-//! The in-memory property graph and the queries agents actually ask of it.
+//! The in-memory symbol graph and its queries (impact, context).
 //!
-//! Storage is intentionally simple (HashMaps + an edge vector with adjacency
-//! indexes). It sits behind this API on purpose: swapping in an on-disk store
-//! (redb / a KuzuDB-style engine) later is an implementation change, not an
-//! interface one. The write layer will also live behind this API — `add_node` /
-//! `remove_file` are already the primitives an `apply_edit` would call.
+//! Nodes are stored in a HashMap keyed by id; edges in a vector with
+//! out/in adjacency indexes rebuilt by `reindex`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,9 +28,7 @@ impl Graph {
         self.nodes.insert(node.id.clone(), node);
     }
 
-    /// Adjacency is rebuilt in bulk via `reindex`; callers add all edges then
-    /// reindex once. (Cheaper than maintaining adjacency per insert during a
-    /// full build.)
+    /// Appends an edge. Adjacency is not updated until `reindex` is called.
     pub fn add_edge(&mut self, edge: Edge) {
         self.edges.push(edge);
     }
@@ -58,14 +53,14 @@ impl Graph {
         self.edges.len()
     }
 
-    /// Keep only edges matching a predicate. Used to drop all CALLS edges before
-    /// re-resolving during an incremental update.
+    /// Keep only edges matching a predicate. Adjacency is not updated until
+    /// `reindex` is called.
     pub fn retain_edges<F: Fn(&Edge) -> bool>(&mut self, keep: F) {
         self.edges.retain(|e| keep(e));
     }
 
     /// Remove every node belonging to `file` and any edge touching them.
-    /// The first half of an incremental re-index of that file.
+    /// Adjacency is not updated until `reindex` is called.
     pub fn remove_file(&mut self, file: &str) {
         let removed: HashSet<SymbolId> = self
             .nodes
@@ -102,19 +97,12 @@ impl Graph {
             .unwrap_or_default()
     }
 
-    /// Blast radius: everything that may be affected by changing `id`, in one
-    /// call — the primitive that saves an agent ten query round-trips.
+    /// Impact analysis: every symbol that may be affected by changing `id`, up
+    /// to `max_depth` hops.
     ///
-    /// Dispatch-aware: OVERRIDES edges are traversed both ways. Changing
-    /// `Dog.speak` affects callers of `Animal.speak` (their call may dispatch
-    /// to the changed override), and changing `Animal.speak` affects
-    /// everything overriding it. Name-only tools miss this entirely.
-    ///
-    /// Every edge here was certain enough to exist at all (see `resolve.rs`'s
-    /// refusal rules), so there's nothing to rank by reliability — this is
-    /// plain reverse BFS, reporting the shortest depth at which each symbol
-    /// is reachable. Results are sorted by (depth, id) — deterministic and
-    /// diffable.
+    /// Reverse BFS over CALLS edges, plus OVERRIDES edges in both directions
+    /// (a call to `Animal.speak` may dispatch to `Dog.speak`). Each hit carries
+    /// its shortest depth; results are sorted by (depth, id) and exclude `id`.
     pub fn impact(&self, id: &str, max_depth: u32) -> Vec<ImpactHit> {
         use std::collections::VecDeque;
 
@@ -144,8 +132,7 @@ impl Graph {
         out
     }
 
-    /// Who is one hop "upstream" in the may-be-affected sense: direct callers,
-    /// plus both directions of OVERRIDES (dynamic dispatch aliasing).
+    /// One hop of impact: direct callers, plus both ends of OVERRIDES edges.
     fn affected_neighbors(&self, id: &str) -> Vec<SymbolId> {
         let mut out = Vec::new();
         for e in self.in_edges(id) {
@@ -161,9 +148,8 @@ impl Graph {
         out
     }
 
-    /// 360° view of one symbol: what it is, what it calls, who calls it, what
-    /// it contains, and its inheritance relations. One compact payload — an
-    /// agent should never need a second query to understand a symbol's place.
+    /// The node plus its calls, callers, children, inheritance, and override
+    /// edges. `None` if `id` is not in the graph.
     pub fn context(&self, id: &str) -> Option<Context<'_>> {
         let node = self.nodes.get(id)?;
         let outgoing = self.out_edges(id);
@@ -208,7 +194,7 @@ pub struct Context<'a> {
     pub overridden_by: Vec<&'a Edge>,
 }
 
-/// One entry in a blast radius: how far away, in call/override hops.
+/// One entry in an impact result: a symbol and its distance in call/override hops.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImpactHit {
     pub id: SymbolId,

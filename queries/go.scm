@@ -24,10 +24,37 @@
       type: (type_identifier) @recv.type))
   name: (field_identifier) @name) @def.method
 
+; generic receivers: func (b *Box[T]) Get() / func (b Box[T]) Peek()
+(method_declaration
+  receiver: (parameter_list
+    (parameter_declaration
+      type: (pointer_type (generic_type type: (type_identifier) @recv.type))))
+  name: (field_identifier) @name) @def.method
+
+(method_declaration
+  receiver: (parameter_list
+    (parameter_declaration
+      type: (generic_type type: (type_identifier) @recv.type)))
+  name: (field_identifier) @name) @def.method
+
 (type_declaration
   (type_spec
     name: (type_identifier) @name
     type: (struct_type))) @def.struct
+
+; any other named type: `type ID int`, `type Handler func(int)` (structs and
+; interfaces win the tie in extract)
+(type_declaration
+  (type_spec
+    name: (type_identifier) @name)) @def.type
+
+; package-level constants and vars
+(source_file
+  (const_declaration
+    (const_spec name: (identifier) @name) @def.constant))
+(source_file
+  (var_declaration
+    (var_spec name: (identifier) @name) @def.constant))
 
 (type_declaration
   (type_spec
@@ -55,8 +82,7 @@
     (composite_literal
       type: (type_identifier) @bind.ctor)))
 
-; struct field: Repo *UserRepo → typed as self.Repo (Go has no this/self, but
-; receiver vars get their own bindings; field path kept for uniformity)
+; struct field: Repo *UserRepo → typed as self.Repo
 (field_declaration
   name: (field_identifier) @bind.field
   type: (type_identifier) @bind.ctor)
@@ -80,3 +106,8 @@
   function: (selector_expression
     operand: (_) @receiver
     field: (field_identifier) @name)) @ref.method
+
+; --- x := value: derive a type from the value, or clear an earlier one ---
+(short_var_declaration
+  left: (expression_list (identifier) @bind.var)
+  right: (expression_list (_) @bind.value))

@@ -62,8 +62,8 @@ fn external_imports_produce_no_fake_edges() {
         "c.py",
         "from os.path import join\n\ndef run():\n    return join('x', 'y')\n",
     );
-    // A same-named decoy elsewhere in the repo: naive name-matching would link
-    // run() → d.py#fn:join. The import says os.path — we must refuse instead.
+    // A same-named function elsewhere in the repo. The import says os.path,
+    // so run() must not be linked to d.py#fn:join.
     write(&root, "d.py", "def join(a, b):\n    return a + b\n");
 
     let index = Index::build(&root).unwrap();
@@ -87,8 +87,8 @@ fn ids_are_stable_across_body_edits_and_shifts() {
     let mut index = Index::build(&root).unwrap();
     let before = index.graph.node("a.py#fn:helper").unwrap().content_hash;
 
-    // Insert a new function ABOVE helper and change helper's body: every byte
-    // range in the file shifts, the body changes — the id must not.
+    // Insert a new function above helper and change helper's body: byte
+    // ranges and the body change, the id does not.
     write(
         &root,
         "a.py",
@@ -103,8 +103,7 @@ fn ids_are_stable_across_body_edits_and_shifts() {
         .expect("helper id must survive the edit");
     assert_ne!(node.content_hash, before, "content hash should change");
 
-    // And the incoming edge from b.py must still be there, pointing at the
-    // same stable id — b.py itself was never touched.
+    // The incoming edge from the unchanged b.py still points at the same id.
     let impact = index.graph.impact("a.py#fn:helper", 2);
     assert!(impact.iter().any(|h| h.id == "b.py#fn:caller"));
 }
@@ -126,8 +125,8 @@ fn incremental_update_rewires_and_removes_edges() {
         .iter()
         .any(|h| h.id == "b.py#fn:caller"));
 
-    // Rename helper → helper2 in a.py only. The old edge must disappear even
-    // though b.py itself never changed (its callee's definition set did).
+    // Rename helper → helper2 in a.py only. The old edge from b.py disappears
+    // even though b.py did not change.
     write(&root, "a.py", "def helper2():\n    return 1\n");
     index.refresh(&root).unwrap();
     assert!(index.graph.node("a.py#fn:helper").is_none());
@@ -137,7 +136,7 @@ fn incremental_update_rewires_and_removes_edges() {
         "edge to the removed symbol must be gone"
     );
 
-    // Now update b.py to call helper2 — the edge should rewire.
+    // Update b.py to call helper2; the edge points to the new name.
     write(
         &root,
         "b.py",
@@ -187,7 +186,7 @@ fn self_calls_resolve_to_own_class_not_decoys() {
         "svc.py",
         "class Service:\n    def run(self):\n        return self.step()\n\n    def step(self):\n        return 1\n",
     );
-    // A decoy `step` that bare name-matching would happily link to.
+    // Another `step` that must not be linked by name alone.
     write(&root, "decoy.py", "def step():\n    return 999\n");
 
     let index = Index::build(&root).unwrap();
@@ -243,10 +242,8 @@ fn inheritance_edges_and_dispatch_aware_impact() {
         "dog.py",
         "from animal import Animal\n\nclass Dog(Animal):\n    def speak(self):\n        return 'woof'\n",
     );
-    // `a: Animal` is a typed receiver — the call resolves with certainty to
-    // Animal's own method chain, not a guess between Animal.speak and
-    // Dog.speak (an untyped `a.speak()` would be genuinely ambiguous between
-    // the two and must refuse rather than pick one by tie-break).
+    // `a: Animal` is a typed receiver, so the call resolves to Animal.speak.
+    // (An untyped `a.speak()` is ambiguous and gets no edge.)
     write(
         &root,
         "main.py",
@@ -274,9 +271,9 @@ fn inheritance_edges_and_dispatch_aware_impact() {
         "Dog.speak must OVERRIDES Animal.speak"
     );
 
-    // Dispatch-aware blast radius: changing Dog.speak must reach narrate()
-    // even though narrate's call edge points at a `speak` method it found by
-    // name — the OVERRIDES link carries the impact across dispatch.
+    // Blast radius follows dispatch: changing Dog.speak reaches narrate()
+    // through the OVERRIDES edge, though narrate's call edge points at
+    // Animal.speak.
     let impact = index.graph.impact("dog.py#class:Dog/method:speak", 4);
     assert!(
         impact.iter().any(|h| h.id == "main.py#fn:narrate"),
@@ -293,9 +290,8 @@ fn untyped_ambiguous_method_name_refuses_rather_than_guesses() {
         "dog.py",
         "from animal import Animal\n\nclass Dog(Animal):\n    def speak(self):\n        return 'woof'\n",
     );
-    // `a` has no type annotation — nothing says whether this is an Animal or
-    // a Dog, and both define `speak`. There must be no edge at all, not a
-    // tie-broken guess at one of them.
+    // `a` has no type annotation and both Animal and Dog define `speak`, so
+    // there is no edge.
     write(&root, "main.py", "def narrate(a):\n    return a.speak()\n");
 
     let index = Index::build(&root).unwrap();
@@ -589,9 +585,12 @@ fn html_is_one_page_node_linked_to_its_css_and_js() {
 
     let index = Index::build(&root).unwrap();
 
-    // One node for the whole page — not one per element.
+    // One node for the whole page, not one per element.
     let page = index.graph.node("index.html#mod:index").expect("page node must exist");
-    assert_eq!(index.graph.nodes().filter(|n| n.file == "index.html").count(), 1);
+    assert_eq!(
+        index.graph.nodes().filter(|n| n.file == "index.html" && !n.kind.is_skeleton()).count(),
+        1
+    );
 
     // The page references both the class and the id selector used in it.
     let out = index.graph.out_edges(&page.id);
@@ -604,8 +603,7 @@ fn html_is_one_page_node_linked_to_its_css_and_js() {
         "page must link to the #header rule it uses"
     );
 
-    // The inline onclick handler resolves as a real call — same machinery as
-    // any other call in the codebase.
+    // The inline onclick handler resolves as a call edge.
     assert!(
         out.iter().any(|e| e.kind == EdgeKind::Calls && e.to == "app.js#fn:handleClick"),
         "onclick=\"handleClick()\" must resolve to the real JS function"
@@ -625,7 +623,7 @@ fn html_style_links_update_incrementally_when_css_changes() {
         ".btn doesn't exist yet — no edge should exist"
     );
 
-    // The rule shows up later — a realistic edit order (markup before CSS).
+    // The CSS rule is added after the markup.
     write(&root, "styles.css", "body {\n    margin: 0;\n}\n\n.btn {\n    color: green;\n}\n");
     index.update(&root, &["styles.css".to_string()], &[]).unwrap();
 
@@ -638,7 +636,7 @@ fn html_style_links_update_incrementally_when_css_changes() {
         "adding the .btn rule must re-link the page that already referenced it"
     );
 
-    // And removing it again must drop the edge, not leave it dangling.
+    // Removing the rule drops the edge.
     write(&root, "styles.css", "body {\n    margin: 0;\n}\n");
     index.update(&root, &["styles.css".to_string()], &[]).unwrap();
     assert!(
@@ -649,8 +647,8 @@ fn html_style_links_update_incrementally_when_css_changes() {
 
 #[test]
 fn css_rule_names_never_leak_into_unrelated_code_calls() {
-    // A C function and a CSS rule can legally share a name — they must never
-    // resolve to each other just because both exist somewhere in the repo.
+    // A C function and a CSS rule with the same name never resolve to each
+    // other.
     let root = fixture("no-cross-lang-leak");
     write(&root, "styles.css", ".submit {\n    color: blue;\n}\n");
     write(
@@ -676,10 +674,8 @@ fn css_rule_names_never_leak_into_unrelated_code_calls() {
 
 #[test]
 fn tsx_files_parse_jsx_without_syntax_errors() {
-    // .tsx needs the TSX grammar, not plain TypeScript — JSX markup is a
-    // syntax error under the plain grammar. This is exactly the condition
-    // the write-path's pre-write syntax guard checks, so getting this wrong
-    // would make every valid React component look "broken" to `replace_body`.
+    // .tsx uses the TSX grammar; JSX is a syntax error under plain TypeScript,
+    // and the pre-write syntax check in `replace_body` would reject it.
     let lang = sharingan::lang::detect(Path::new("Button.tsx")).expect("tsx must be recognized");
     assert_eq!(lang.name, "tsx");
 
@@ -694,4 +690,323 @@ fn tsx_files_parse_jsx_without_syntax_errors() {
     write(&root, "Button.tsx", source);
     let index = Index::build(&root).unwrap();
     assert!(index.graph.node("Button.tsx#fn:Button").is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Receiver typing: scope, shadowing, return types, ORM lookups, field chains
+// ---------------------------------------------------------------------------
+
+fn calls_from(index: &Index, from: &str) -> Vec<String> {
+    let mut v: Vec<String> = index
+        .graph
+        .out_edges(from)
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .map(|e| e.to.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_binding_never_leaks_into_another_function() {
+    let root = fixture("bind-scope");
+    write(
+        &root,
+        "m.py",
+        "class Repo:\n    def save(self):\n        return 1\n\ndef a():\n    r = Repo()\n    return r.save()\n\ndef b(r):\n    return r.save()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "m.py#fn:a"), vec!["m.py#class:Repo", "m.py#class:Repo/method:save"]);
+    assert!(calls_from(&index, "m.py#fn:b").is_empty(), "b's parameter is untyped; a's binding must not apply");
+}
+
+#[test]
+fn reassignment_clears_or_replaces_a_type() {
+    let root = fixture("bind-shadow");
+    write(
+        &root,
+        "m.py",
+        "class Repo:\n    def save(self):\n        return 1\n\nclass Cache:\n    def save(self):\n        return 2\n\ndef load():\n    return {}\n\ndef f():\n    x = Repo()\n    x = load()\n    return x.save()\n\ndef g():\n    x = Repo()\n    x = Cache()\n    return x.save()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert!(!calls_from(&index, "m.py#fn:f").iter().any(|c| c.ends_with("method:save")), "x was reassigned to an untyped value");
+    assert!(calls_from(&index, "m.py#fn:g").contains(&"m.py#class:Cache/method:save".to_string()));
+}
+
+#[test]
+fn declared_return_types_and_orm_lookups_type_a_variable() {
+    let root = fixture("bind-returns");
+    write(
+        &root,
+        "models.py",
+        "class User:\n    def greet(self):\n        return 'hi'\n\ndef find_user(uid) -> 'User':\n    return None\n\ndef maybe_user() -> Optional[User]:\n    return None\n",
+    );
+    write(
+        &root,
+        "app.py",
+        "from models import User, find_user, maybe_user\n\ndef a():\n    u = find_user(1)\n    return u.greet()\n\ndef b():\n    u = User.query.filter_by(name='x').first()\n    return u.greet()\n\ndef c():\n    u = maybe_user()\n    return u.greet()\n\ndef d():\n    u = db.session.get(User, 3)\n    return u.greet()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    for f in ["a", "b", "c", "d"] {
+        assert!(
+            calls_from(&index, &format!("app.py#fn:{f}")).contains(&"models.py#class:User/method:greet".to_string()),
+            "{f} should reach User.greet"
+        );
+    }
+}
+
+#[test]
+fn field_chains_and_self_returning_constructors_resolve_in_rust() {
+    let root = fixture("bind-chain");
+    write(
+        &root,
+        "src/graph.rs",
+        "pub struct Graph { n: u32 }\nimpl Graph {\n    pub fn node(&self) -> u32 { self.n }\n}\n",
+    );
+    write(
+        &root,
+        "src/index.rs",
+        "use crate::graph::Graph;\npub struct Index { pub graph: Graph }\nimpl Index {\n    pub fn open() -> Result<Self, String> { Err(String::new()) }\n}\n",
+    );
+    write(
+        &root,
+        "src/mask.rs",
+        "use crate::index::Index;\npub struct Mask { index: Index }\nimpl Mask {\n    fn peek(&self) -> u32 { self.index.graph.node() }\n}\nfn boot() -> u32 {\n    let i = Index::open().unwrap_or_else(|_| panic!());\n    let j = Index::open()?;\n    j.graph.node()\n}\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert!(calls_from(&index, "src/mask.rs#impl:Mask/method:peek").contains(&"src/graph.rs#impl:Graph/method:node".to_string()));
+    assert!(calls_from(&index, "src/mask.rs#fn:boot").contains(&"src/graph.rs#impl:Graph/method:node".to_string()));
+}
+
+#[test]
+fn submodule_imported_from_a_package_resolves() {
+    let root = fixture("submodule-import");
+    write(&root, "pkg/__init__.py", "");
+    write(&root, "pkg/utils/__init__.py", "");
+    write(&root, "pkg/utils/email.py", "def verify(addr):\n    return addr\n");
+    write(&root, "pkg/auth.py", "from pkg.utils import email\n\ndef register():\n    return email.verify('a')\n");
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "pkg/auth.py#fn:register"), vec!["pkg/utils/email.py#fn:verify"]);
+}
+
+// ---------------------------------------------------------------------------
+// Refusals: shapes where the only available answer would be a guess
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bare_calls_never_resolve_to_methods() {
+    let root = fixture("bare-not-method");
+    write(
+        &root,
+        "store.py",
+        "class File:\n    def open(self, path):\n        return path\n\ndef load(path):\n    with open(path) as fh:\n        return fh.read()\n",
+    );
+    // `Type::f()` in Rust is a call on the type, not a bare call.
+    write(
+        &root,
+        "src/lib.rs",
+        "pub struct Foo;\nimpl Foo {\n    pub fn new() -> Foo { Foo }\n    pub fn again() -> Foo { Self::new() }\n}\npub fn make() -> Foo { Foo::new() }\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert!(calls_from(&index, "store.py#fn:load").is_empty(), "builtin open() must not link to File.open");
+    assert_eq!(calls_from(&index, "src/lib.rs#fn:make"), vec!["src/lib.rs#impl:Foo/method:new"]);
+    assert_eq!(calls_from(&index, "src/lib.rs#impl:Foo/method:again"), vec!["src/lib.rs#impl:Foo/method:new"]);
+}
+
+#[test]
+fn python_absolute_imports_are_anchored_at_source_roots() {
+    let root = fixture("py-roots");
+    // A nested file named like a stdlib module is not `import json`.
+    write(&root, "app/json.py", "def dumps(x):\n    return str(x)\n");
+    write(&root, "main.py", "import json\n\ndef run(x):\n    return json.dumps(x)\n");
+    // A package under Lib/ still resolves from inside the package.
+    write(&root, "Lib/email/__init__.py", "");
+    write(&root, "Lib/email/utils.py", "def f():\n    return 1\n");
+    write(&root, "Lib/email/message.py", "from email import utils\n\ndef g():\n    return utils.f()\n");
+    // src layout: tests import the package by its top-level name.
+    write(&root, "src/shop/__init__.py", "");
+    write(&root, "src/shop/cart.py", "def total():\n    return 0\n");
+    write(&root, "tests/test_cart.py", "from shop.cart import total\n\ndef test_total():\n    return total()\n");
+    let index = Index::build(&root).unwrap();
+    assert!(calls_from(&index, "main.py#fn:run").is_empty(), "json.dumps must not link to app/json.py");
+    assert_eq!(calls_from(&index, "Lib/email/message.py#fn:g"), vec!["Lib/email/utils.py#fn:f"]);
+    assert_eq!(calls_from(&index, "tests/test_cart.py#fn:test_total"), vec!["src/shop/cart.py#fn:total"]);
+}
+
+#[test]
+fn self_field_bindings_stay_in_their_own_class() {
+    let root = fixture("self-field-class");
+    write(
+        &root,
+        "svc.py",
+        "class Pg:\n    def query(self):\n        return 1\n\nclass A:\n    def __init__(self):\n        self.db = Pg()\n\nclass B(Base):\n    def run(self):\n        return self.db.query()\n\nclass C(A):\n    def run(self):\n        return self.db.query()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert!(calls_from(&index, "svc.py#class:B/method:run").is_empty(), "A's self.db says nothing about B");
+    assert_eq!(calls_from(&index, "svc.py#class:C/method:run"), vec!["svc.py#class:Pg/method:query"]);
+}
+
+#[test]
+fn parameters_and_rebinding_targets_shadow_outer_bindings() {
+    let root = fixture("rebinding-shadow");
+    write(
+        &root,
+        "a.py",
+        "class Pg:\n    def query(self):\n        return 1\n\nx = Pg()\n\ndef handler(x):\n    return x.query()\n\ndef typed(x: Pg):\n    return x.query()\n\ndef tup(other):\n    x = Pg()\n    x, y = other\n    return x.query()\n\ndef loop(items):\n    x = Pg()\n    for x in items:\n        x.query()\n\ndef ctx(cm):\n    x = Pg()\n    with cm as x:\n        x.query()\n\ndef exc():\n    x = Pg()\n    try:\n        pass\n    except E as x:\n        x.query()\n\ndef walrus():\n    if (w := Pg()):\n        return w.query()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    for f in ["handler", "tup", "loop", "ctx", "exc"] {
+        assert!(
+            !calls_from(&index, &format!("a.py#fn:{f}")).iter().any(|c| c.ends_with("method:query")),
+            "{f}: the rebinding hides the outer x"
+        );
+    }
+    for f in ["typed", "walrus"] {
+        assert!(
+            calls_from(&index, &format!("a.py#fn:{f}")).contains(&"a.py#class:Pg/method:query".to_string()),
+            "{f} should reach Pg.query"
+        );
+    }
+}
+
+#[test]
+fn bindings_in_branches_must_agree() {
+    let root = fixture("branch-bindings");
+    write(
+        &root,
+        "a.py",
+        "class Pg:\n    def query(self):\n        return 1\n\nclass Mongo:\n    def query(self):\n        return 2\n\ndef branchy(flag):\n    if flag:\n        y = Mongo()\n    else:\n        y = Pg()\n    return y.query()\n\ndef override(flag):\n    y = Pg()\n    if flag:\n        y = Mongo()\n    return y.query()\n\ndef agree(flag):\n    if flag:\n        y = Pg()\n    else:\n        y = Pg()\n    return y.query()\n\ndef inside(flag):\n    y = Pg()\n    if flag:\n        y = Mongo()\n        return y.query()\n    return 0\n\ndef sequential():\n    y = Mongo()\n    y = Pg()\n    return y.query()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    let pg = "a.py#class:Pg/method:query".to_string();
+    let mongo = "a.py#class:Mongo/method:query".to_string();
+    assert!(!calls_from(&index, "a.py#fn:branchy").iter().any(|c| c.ends_with("method:query")));
+    assert!(!calls_from(&index, "a.py#fn:override").iter().any(|c| c.ends_with("method:query")));
+    assert!(calls_from(&index, "a.py#fn:agree").contains(&pg));
+    assert!(calls_from(&index, "a.py#fn:inside").contains(&mongo));
+    assert!(calls_from(&index, "a.py#fn:sequential").contains(&pg));
+}
+
+#[test]
+fn nested_functions_are_visible_only_inside_their_parent() {
+    let root = fixture("nested-fn-scope");
+    write(
+        &root,
+        "c.py",
+        "def outer():\n    def helper():\n        return 1\n    return helper()\n\ndef other():\n    return helper()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "c.py#fn:outer"), vec!["c.py#fn:outer/fn:helper"]);
+    assert!(calls_from(&index, "c.py#fn:other").is_empty());
+}
+
+#[test]
+fn methods_are_found_on_the_class_by_id_not_by_name() {
+    let root = fixture("class-by-id");
+    write(&root, "b.py", "class Config:\n    def load(self):\n        return 1\n");
+    write(&root, "a.py", "import ext\n\nclass Config(ext.Base):\n    def other(self):\n        return self.load()\n");
+    // Rust: methods in an impl block in another file of the crate still count.
+    write(&root, "src/lib.rs", "pub mod model;\npub mod ops;\n");
+    write(&root, "src/model.rs", "pub struct Model;\n");
+    write(
+        &root,
+        "src/ops.rs",
+        "use crate::model::Model;\nimpl Model {\n    pub fn step(&self) -> u32 { 1 }\n    pub fn run(&self) -> u32 { self.step() }\n}\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert!(calls_from(&index, "a.py#class:Config/method:other").is_empty(), "b.py's Config is another class");
+    assert_eq!(calls_from(&index, "src/ops.rs#impl:Model/method:run"), vec!["src/ops.rs#impl:Model/method:step"]);
+}
+
+#[test]
+fn imported_class_receivers_resolve_through_the_class() {
+    let root = fixture("import-class-recv");
+    write(
+        &root,
+        "lib.py",
+        "class Config:\n    @classmethod\n    def load(cls):\n        return cls()\n\ndef load():\n    return None\n\nclass Other:\n    def save(self):\n        return 1\n",
+    );
+    write(
+        &root,
+        "main.py",
+        "from lib import Config\n\ndef run():\n    return Config.load()\n\ndef missing():\n    return Config.save()\n",
+    );
+    write(&root, "pkg/__init__.py", "def f():\n    return 0\n");
+    write(&root, "pkg/mod.py", "def f():\n    return 1\n");
+    write(&root, "use.py", "from pkg import mod\n\ndef go():\n    return mod.f()\n");
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "main.py#fn:run"), vec!["lib.py#class:Config/method:load"]);
+    assert!(calls_from(&index, "main.py#fn:missing").is_empty(), "Config has no save; Other.save is not it");
+    assert_eq!(calls_from(&index, "use.py#fn:go"), vec!["pkg/mod.py#fn:f"]);
+}
+
+#[test]
+fn method_lookup_follows_the_python_mro() {
+    let root = fixture("python-mro");
+    write(
+        &root,
+        "c.py",
+        "class Zed:\n    def m(self):\n        return 'zed'\n\nclass Alpha:\n    def m(self):\n        return 'alpha'\n\nclass C(Zed, Alpha):\n    def run(self):\n        return self.m()\n\nclass Base:\n    def m(self):\n        return 0\n\nclass Left(Base):\n    pass\n\nclass Right(Base):\n    def m(self):\n        return 1\n\nclass D(Left, Right):\n    def m(self):\n        return super().m()\n\n    def run(self):\n        return self.m()\n",
+    );
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "c.py#class:C/method:run"), vec!["c.py#class:Zed/method:m"]);
+    // Diamond: D → Left → Right → Base, so super().m() is Right.m.
+    assert_eq!(calls_from(&index, "c.py#class:D/method:m"), vec!["c.py#class:Right/method:m"]);
+    let overrides: Vec<String> = index
+        .graph
+        .out_edges("c.py#class:D/method:m")
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Overrides)
+        .map(|e| e.to.clone())
+        .collect();
+    assert_eq!(overrides, vec!["c.py#class:Right/method:m"]);
+}
+
+#[test]
+fn rust_module_relative_paths_resolve_from_the_importing_module() {
+    let root = fixture("rust-relative-use");
+    // Two crates, each with a util module: crate:: stays inside its crate.
+    write(&root, "crates/a/src/main.rs", "mod util;\nuse crate::util::parse;\nfn main() { parse(); }\n");
+    write(&root, "crates/a/src/util.rs", "pub fn parse() {}\n");
+    write(&root, "crates/b/src/util.rs", "pub fn parse() {}\n");
+    // super:: is the parent module; self:: an inline module, not some other file.
+    write(&root, "crates/b/src/net/mod.rs", "pub mod client;\npub fn helper() {}\n");
+    write(
+        &root,
+        "crates/b/src/net/client.rs",
+        "use super::helper;\nuse self::inner::shared;\nmod inner { pub fn shared() {} }\nfn go() { helper(); }\nfn other() { shared(); }\n",
+    );
+    write(&root, "crates/b/src/tools/inner.rs", "pub fn shared() {}\n");
+    write(&root, "crates/b/src/net/helpers.rs", "pub fn helper() {}\n");
+    let index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "crates/a/src/main.rs#fn:main"), vec!["crates/a/src/util.rs#fn:parse"]);
+    assert_eq!(calls_from(&index, "crates/b/src/net/client.rs#fn:go"), vec!["crates/b/src/net/mod.rs#fn:helper"]);
+    assert!(
+        !calls_from(&index, "crates/b/src/net/client.rs#fn:other").contains(&"crates/b/src/tools/inner.rs#fn:shared".to_string()),
+        "self::inner is the inline module, not tools/inner.rs"
+    );
+}
+
+#[test]
+fn incremental_update_follows_field_and_return_type_dependencies() {
+    let root = fixture("incr-field-deps");
+    write(&root, "repo.py", "class Repo:\n    def save(self):\n        return 1\n\nclass Store:\n    def save(self):\n        return 2\n");
+    write(&root, "svc.py", "from repo import Repo, Store\n\nclass Service:\n    def __init__(self):\n        self.repo = Repo()\n");
+    write(&root, "factory.py", "from svc import Service\n\ndef make() -> Service:\n    return Service()\n");
+    write(&root, "main.py", "from factory import make\n\ndef run():\n    s = make()\n    return s.repo.save()\n");
+    let mut index = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "main.py#fn:run"), vec!["factory.py#fn:make", "repo.py#class:Repo/method:save"]);
+
+    write(&root, "svc.py", "from repo import Repo, Store\n\nclass Service:\n    def __init__(self):\n        self.repo = Store()\n");
+    index.refresh(&root).unwrap();
+    assert_eq!(calls_from(&index, "main.py#fn:run"), vec!["factory.py#fn:make", "repo.py#class:Store/method:save"]);
+
+    // A return type changing in a third file re-resolves the caller too.
+    write(&root, "repo.py", "class Repo:\n    def save(self):\n        return 1\n\nclass Store:\n    def save(self):\n        return 2\n\nclass Other:\n    pass\n");
+    write(&root, "factory.py", "from svc import Service\nfrom repo import Other\n\ndef make() -> Other:\n    return Other()\n");
+    index.refresh(&root).unwrap();
+    let fresh = Index::build(&root).unwrap();
+    assert_eq!(calls_from(&index, "main.py#fn:run"), calls_from(&fresh, "main.py#fn:run"));
+    assert_eq!(calls_from(&index, "main.py#fn:run"), vec!["factory.py#fn:make"]);
 }

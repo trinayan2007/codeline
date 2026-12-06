@@ -1,33 +1,46 @@
-//! The orchestrator: walk → hash → parse → extract → resolve (heritage,
-//! overrides, calls) → graph, as `Index::build` (full), `Index::update`
-//! (incremental), and `Index::load`/`save` (warm starts).
+//! Index construction: walk, hash, parse, extract, resolve (heritage,
+//! overrides, calls, imports, style refs), and build the graph. Exposed as
+//! `Index::build` (full), `Index::update` / `Index::refresh` (incremental),
+//! and `Index::load` / `Index::save` (snapshot persistence).
 //!
-//! Files are parsed and extracted in parallel with `rayon`; results merge
-//! single-threaded (cheap, keeps the graph lock-free).
+//! Files are parsed and extracted in parallel with `rayon`; results are
+//! merged into the graph on one thread.
 //!
-//! ## The incremental invariant
+//! ## Incremental invariant
 //!
-//! `update()` must produce the byte-identical graph a full rebuild would.
-//! A CALLS edge from file B can only change if:
-//!   (a) B itself changed (its calls, imports, bindings, or symbols moved),
-//!   (b) the candidate set for a name B calls changed — every such name is in
-//!       `affected_names` (old symbols of touched files + their new symbols),
-//!   (c) B contains a type whose inheritance *chain* passes through a touched
-//!       file — `self.x()` may now resolve to a different ancestor,
-//!   (d) B's imports resolve **through** a touched file (re-export chains) —
-//!       covered because barrel files define names via imports/reexports whose
-//!       targets are in `affected_names` when their sources change, and
-//!       because touched barrels themselves make importers dirty via (b) when
-//!       any of their forwarded names are affected.
-//! Heritage and override edges are few, so they are recomputed globally
-//! (still cheap); CALLS stay targeted.
+//! `update()` must produce the same graph a full rebuild would. A CALLS edge
+//! from file B can only change if:
+//!   (a) B itself changed (its calls, imports, bindings, or symbols),
+//!   (b) the candidate set for a name B calls changed; every such name is in
+//!       `affected_names` (old and new symbols of touched files),
+//!   (c) B contains a type whose inheritance chain passes through a touched
+//!       file, so `self.x()` may resolve to a different ancestor,
+//!   (d) B's imports resolve through a touched file (re-export chains);
+//!       names imported or re-exported by touched files are added to
+//!       `affected_names`, which makes their importers dirty via (b),
+//!   (e) a receiver type in B depends on a field binding or declared return
+//!       type in a touched file: B's receivers name a field a touched file
+//!       binds (`s.repo` when `self.repo = …` changed), or B's bindings name
+//!       an affected function or type, directly or through a chain of
+//!       declared return types,
+//!   (f) the set of Python source roots changed (a package was added or
+//!       removed): every file with Python imports is re-resolved.
+//! Heritage and override edges are recomputed globally; CALLS edges only for
+//! dirty files. IMPORTS edges are re-resolved for the same dirty set, plus
+//! every file whose import module path could match a touched file.
 //!
-//! ## Freshness cost
+//! ## Skeleton
 //!
-//! `refresh()` uses an mtime+size fast-path: unchanged files are stat-compared,
-//! not re-read or re-hashed. A no-op refresh over a big tree is a directory
-//! walk plus stats — milliseconds — which is what makes read-repair-on-every-
-//! tool-call affordable.
+//! Every walked file becomes a File node: parsed files contain their
+//! heading, symbols, and loose code; other files carry their text, or
+//! nothing for binary and oversized files. Dir nodes and dir -> child
+//! CONTAINS edges are rebuilt from the file set after every build and update
+//! (`rebuild_skeleton`).
+//!
+//! ## Refresh
+//!
+//! `refresh()` skips files whose mtime and size match the stored values, so
+//! unchanged files are stat'ed rather than re-read and re-hashed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -42,23 +55,23 @@ use crate::hashing::{self, FileDigests};
 use crate::identity;
 use crate::resolve::{self, ClassBases, Facts, SymbolTable};
 use crate::store::{self, Snapshot};
-use crate::types::{Edge, EdgeKind};
+use crate::types::{Edge, EdgeKind, Node, Span, SymbolKind};
 use crate::{lang, walk};
 
-/// A built index: the graph, per-file digests + stat data (for incremental
-/// diff), and per-file facts so updates re-resolve without re-parsing
-/// untouched files.
+/// A built index: the graph, per-file digests and stat data for change
+/// detection, and per-file extraction facts so updates re-resolve without
+/// re-parsing untouched files.
 pub struct Index {
     pub graph: Graph,
     pub digests: FileDigests,
-    /// file → (mtime_ns, size): the fast-path for skipping unchanged files.
+    /// file -> (mtime_ns, size), used to skip unchanged files on refresh.
     file_stats: HashMap<String, (i128, u64)>,
     file_refs: HashMap<String, Vec<RawRef>>,
     file_imports: HashMap<String, Vec<Import>>,
     file_heritage: HashMap<String, Vec<Heritage>>,
     file_bindings: HashMap<String, Vec<Binding>>,
     file_reexports: HashMap<String, Vec<Reexport>>,
-    /// HTML only: class/id names referenced, resolved against CSS rules.
+    /// HTML only: referenced class/id names, resolved against CSS rules.
     file_style_refs: HashMap<String, Vec<String>>,
 }
 
@@ -86,20 +99,14 @@ impl Index {
         }
     }
 
-    /// Full index of `root`.
+    /// Builds a full index of `root`.
     pub fn build(root: &Path) -> Result<Index> {
         let files = walk::walk(root);
 
         let per_file: Vec<(String, [u8; 32], (i128, u64), FileArtifacts)> = files
             .par_iter()
             .filter_map(|d| {
-                let bytes = fs::read(&d.abs_path).ok()?;
-                let language = lang::detect(&d.abs_path)?;
-                // Hash raw bytes so change-detection matches `refresh` (a file
-                // with invalid UTF-8 must not look "changed" on every pass).
-                let hash = hashing::hash_bytes(&bytes);
-                let source = String::from_utf8_lossy(&bytes);
-                let artifacts = extract::extract(&d.rel_path, language, &source);
+                let (hash, artifacts) = load_file(&d.abs_path, &d.rel_path, d.size, d.mtime_ns)?;
                 Some((d.rel_path.clone(), hash, (d.mtime_ns, d.size), artifacts))
             })
             .collect();
@@ -110,9 +117,10 @@ impl Index {
             index.file_stats.insert(rel.clone(), stat);
             index.absorb_artifacts(rel, art);
         }
+        index.rebuild_skeleton();
 
-        // Resolve everything once all symbols exist: heritage first (calls
-        // walk the inheritance chain), then overrides, then all calls.
+        // Resolve after all symbols exist: heritage first (call resolution
+        // walks the inheritance chain), then overrides, calls, style refs, imports.
         let mut all_refs: Vec<RawRef> = index.file_refs.values().flatten().cloned().collect();
         sort_refs(&mut all_refs);
         let new_edges = {
@@ -126,6 +134,7 @@ impl Index {
                 &index.file_style_refs,
                 index.file_style_refs.keys().cloned(),
             ));
+            edges.extend(resolve::resolve_imports(&table, &facts, index.file_imports.keys().cloned()));
             edges
         };
         for e in new_edges {
@@ -136,10 +145,10 @@ impl Index {
         Ok(index)
     }
 
-    /// Incrementally fold changed/deleted files into the index. Paths are
+    /// Applies changed and deleted files to the index. Paths are
     /// repo-relative and forward-slashed, as produced by `FileDigests::diff`.
     pub fn update(&mut self, root: &Path, changed: &[String], deleted: &[String]) -> Result<()> {
-        // Old inheritance structure, captured before anything is removed —
+        // Old inheritance structure, captured before anything is removed;
         // chain-dirty detection below needs both the old and new shape.
         let old_bases: ClassBases = {
             let mut m: ClassBases = HashMap::new();
@@ -158,8 +167,8 @@ impl Index {
             .filter(|n| touched.contains(n.file.as_str()))
             .map(|n| n.name.clone())
             .collect();
-        // Names forwarded by touched barrel files count as affected too: an
-        // importer through the barrel must re-resolve.
+        // Names imported or re-exported by touched files are affected too, so
+        // files importing through them re-resolve.
         for f in &touched {
             for i in self.file_imports.get(f).into_iter().flatten() {
                 affected_names.insert(i.name.clone());
@@ -171,6 +180,17 @@ impl Index {
             }
         }
 
+        // Fields bound by touched files, before and after the change.
+        let mut touched_fields: HashSet<String> = HashSet::new();
+        for f in &touched {
+            for b in self.file_bindings.get(f).into_iter().flatten() {
+                if let Some(field) = field_name(&b.var) {
+                    touched_fields.insert(field.to_string());
+                }
+            }
+        }
+        let old_py_roots = self.python_roots();
+
         for f in deleted {
             self.graph.remove_file(f);
             self.digests.remove(f);
@@ -181,20 +201,14 @@ impl Index {
         for f in changed {
             self.graph.remove_file(f);
             let abs = root.join(f);
-            let bytes = match fs::read(&abs) {
-                Ok(b) => b,
-                Err(_) => {
-                    // Raced with a delete; treat as gone.
-                    self.digests.remove(f);
-                    self.file_stats.remove(f);
-                    self.remove_facts(f);
-                    continue;
-                }
+            let (mtime, size) = stat_of(&abs);
+            let Some((hash, art)) = load_file(&abs, f, size, mtime) else {
+                // File was deleted after the diff; treat it as gone.
+                self.digests.remove(f);
+                self.file_stats.remove(f);
+                self.remove_facts(f);
+                continue;
             };
-            let Some(language) = lang::detect(&abs) else { continue };
-            let hash = hashing::hash_bytes(&bytes);
-            let source = String::from_utf8_lossy(&bytes);
-            let art = extract::extract(f, language, &source);
 
             for node in &art.nodes {
                 affected_names.insert(node.name.clone());
@@ -207,32 +221,61 @@ impl Index {
                     affected_names.insert(n.clone());
                 }
             }
+            for b in &art.bindings {
+                if let Some(field) = field_name(&b.var) {
+                    touched_fields.insert(field.to_string());
+                }
+            }
             self.digests.insert(f.clone(), hash);
-            self.file_stats.insert(f.clone(), stat_of(&abs));
+            self.file_stats.insert(f.clone(), (mtime, size));
             self.absorb_artifacts(f.clone(), art);
         }
+        self.rebuild_skeleton();
+        let roots_changed = old_py_roots != self.python_roots();
 
-        // --- Resolution (read-only against the settled node set). ---
+        // Resolution (read-only against the settled node set).
         let (new_edges, dirty) = {
             let table = SymbolTable::new(&self.graph);
             let facts = self.facts();
 
-            // Heritage + overrides: recomputed globally (few and cheap).
+            // Heritage and overrides are recomputed globally.
             let (mut edges, bases) = resolve::resolve_heritage(&table, &facts);
             edges.extend(resolve::compute_overrides(&table, &bases));
 
-            // Dirty files: touched ∪ callers of affected names ∪ files whose
-            // types' inheritance chain (old or new) passes through a touched
-            // file. BTreeSet for deterministic re-resolution order.
+            // Dirty files: touched, callers of affected names, HTML pages
+            // referencing affected names, files whose types' inheritance chain
+            // (old or new) passes through a touched file, and affected
+            // importers. BTreeSet gives a deterministic re-resolution order.
             let mut dirty: BTreeSet<String> = touched.iter().cloned().collect();
             for (file, refs) in &self.file_refs {
                 if refs.iter().any(|r| affected_names.contains(&r.name)) {
                     dirty.insert(file.clone());
                 }
             }
-            // HTML pages whose class/id references name something that just
-            // changed (a CSS rule renamed, added, or removed) need their
-            // style-ref edges re-linked the same way a caller re-resolves.
+            // Receiver types that may depend on a touched file (see (e)).
+            let (type_names, fields) = self.type_dependencies(&affected_names, touched_fields);
+            for (file, refs) in &self.file_refs {
+                let uses_field = refs.iter().any(|r| {
+                    r.receiver.as_deref().map_or(false, |recv| {
+                        recv.split('.').skip(1).any(|seg| fields.contains(seg))
+                    })
+                });
+                if uses_field {
+                    dirty.insert(file.clone());
+                }
+            }
+            for (file, bindings) in &self.file_bindings {
+                if bindings.iter().any(|b| binding_names(b).any(|n| type_names.contains(n))) {
+                    dirty.insert(file.clone());
+                }
+            }
+            if roots_changed {
+                for file in self.file_imports.keys() {
+                    if lang::detect(Path::new(file)).map_or(false, |l| l.name == "python") {
+                        dirty.insert(file.clone());
+                    }
+                }
+            }
             for (file, style_refs) in &self.file_style_refs {
                 if style_refs.iter().any(|n| affected_names.contains(n)) {
                     dirty.insert(file.clone());
@@ -241,6 +284,25 @@ impl Index {
             for node in self.graph.nodes().filter(|n| n.kind.is_container()) {
                 if chain_touches(&node.id, &old_bases, &bases, &touched) {
                     dirty.insert(node.file.clone());
+                }
+            }
+            // Importers whose import edges may have changed: they import an
+            // affected name, or their module path could match a touched file
+            // (added, deleted, or in a package directory).
+            for (file, imports) in &self.file_imports {
+                if dirty.contains(file) {
+                    continue;
+                }
+                let lang = lang::detect(Path::new(file)).map_or("", |l| l.name);
+                let hit = imports.iter().any(|i| {
+                    affected_names.contains(&i.name)
+                        || affected_names.contains(&i.target)
+                        || i.module.as_deref().map_or(false, |m| {
+                            touched.iter().any(|t| resolve::module_may_match(m, file, lang, t))
+                        })
+                });
+                if hit {
+                    dirty.insert(file.clone());
                 }
             }
 
@@ -257,10 +319,11 @@ impl Index {
                 &self.file_style_refs,
                 dirty.iter().cloned(),
             ));
+            edges.extend(resolve::resolve_imports(&table, &facts, dirty.iter().cloned()));
             (edges, dirty)
         };
 
-        // --- Mutation: drop superseded edges, install the fresh ones. ---
+        // Drop superseded edges and install the new ones.
         self.graph.retain_edges(|e| match e.kind {
             EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Overrides => false,
             EdgeKind::Calls | EdgeKind::Imports => {
@@ -276,9 +339,8 @@ impl Index {
         Ok(())
     }
 
-    /// Re-derive the change set from disk and apply it. The mtime+size
-    /// fast-path means unchanged files cost one stat, not a read+hash.
-    /// Returns `(changed, deleted)` counts.
+    /// Re-derives the change set from disk and applies it. Files whose mtime
+    /// and size are unchanged are not re-read. Returns `(changed, deleted)` counts.
     pub fn refresh(&mut self, root: &Path) -> Result<(usize, usize)> {
         let files = walk::walk(root);
         let mut fresh = FileDigests::new();
@@ -288,19 +350,13 @@ impl Index {
             fresh_stats.insert(d.rel_path.clone(), (d.mtime_ns, d.size));
             let known = self.file_stats.get(&d.rel_path) == Some(&(d.mtime_ns, d.size))
                 && d.mtime_ns != 0;
-            let digest = if known {
-                match self.digests.get(&d.rel_path) {
-                    Some(h) => *h,
-                    None => match fs::read(&d.abs_path) {
-                        Ok(b) => hashing::hash_bytes(&b),
-                        Err(_) => continue,
-                    },
-                }
-            } else {
-                match fs::read(&d.abs_path) {
-                    Ok(b) => hashing::hash_bytes(&b),
-                    Err(_) => continue,
-                }
+            let cached = if known { self.digests.get(&d.rel_path).copied() } else { None };
+            let digest = match cached {
+                Some(h) => h,
+                None => match digest_of(&d.abs_path, d.size, d.mtime_ns) {
+                    Some(h) => h,
+                    None => continue,
+                },
             };
             fresh.insert(d.rel_path.clone(), digest);
         }
@@ -315,13 +371,13 @@ impl Index {
 
     // -- persistence ---------------------------------------------------------
 
-    /// Where the snapshot lives, relative to the indexed root.
+    /// Snapshot path: `<root>/.sharingan/index.json`.
     fn snapshot_path(root: &Path) -> std::path::PathBuf {
         root.join(".sharingan").join("index.json")
     }
 
-    /// Serialize the whole index. Failures are the caller's to log — the
-    /// snapshot is a cache, losing it costs one rebuild.
+    /// Writes the index snapshot atomically (temp file, then rename). Errors
+    /// are returned for the caller to log; a missing snapshot means a rebuild.
     pub fn save(&self, root: &Path) -> Result<()> {
         let snap = Snapshot {
             version: store::SNAPSHOT_VERSION,
@@ -331,7 +387,17 @@ impl Index {
                 .iter()
                 .map(|(f, (m, s))| (f.clone(), *m, *s))
                 .collect(),
-            nodes: self.graph.nodes().map(store::NodeDto::from_node).collect(),
+            // Bodies are not stored; they are byte ranges of files on disk
+            // and are refilled on load.
+            nodes: self
+                .graph
+                .nodes()
+                .map(|n| {
+                    let mut dto = store::NodeDto::from_node(n);
+                    dto.body = String::new();
+                    dto
+                })
+                .collect(),
             edges: self.graph.edges().cloned().collect(),
             refs: self
                 .file_refs
@@ -380,8 +446,9 @@ impl Index {
         Ok(())
     }
 
-    /// Restore from the snapshot. `None` on any problem — caller rebuilds.
-    /// Always follow with `refresh()` to reconcile disk drift.
+    /// Restores the index from its snapshot. Returns `None` if the snapshot is
+    /// missing, unreadable, or a different version. Follow with `refresh()`
+    /// to pick up changes made on disk since the snapshot.
     pub fn load(root: &Path) -> Option<Index> {
         let bytes = fs::read(Self::snapshot_path(root)).ok()?;
         let snap: Snapshot = serde_json::from_slice(&bytes).ok()?;
@@ -396,8 +463,25 @@ impl Index {
         for (f, m, s) in snap.stats {
             index.file_stats.insert(f, (m, s));
         }
+        // Refill bodies from disk, one read per file. Files changed since the
+        // snapshot are re-extracted by the following refresh.
+        let mut by_file: HashMap<String, Vec<store::NodeDto>> = HashMap::new();
         for dto in snap.nodes {
-            index.graph.add_node(dto.into_node()?);
+            by_file.entry(dto.file.clone()).or_default().push(dto);
+        }
+        for (file, dtos) in by_file {
+            let bytes = fs::read(root.join(&file)).unwrap_or_default();
+            for mut dto in dtos {
+                let carries_text = !(dto.kind == crate::types::SymbolKind::File
+                    && dto.lang != lang::TEXT_LANG)
+                    && dto.kind != crate::types::SymbolKind::Dir;
+                if carries_text {
+                    if let Some(slice) = bytes.get(dto.span.start_byte..dto.span.end_byte) {
+                        dto.body = String::from_utf8_lossy(slice).into_owned();
+                    }
+                }
+                index.graph.add_node(dto.into_node()?);
+            }
         }
         for e in snap.edges {
             index.graph.add_edge(e);
@@ -435,11 +519,15 @@ impl Index {
 
     // -- write-layer lookups ---------------------------------------------------
 
-    /// Every call site that resolves to `target`, as `(file, site_byte)`. The
-    /// write layer's rename uses this to rewrite exactly the right
-    /// identifiers — a site only appears here at all if resolution was
-    /// certain it targets `target`.
+    /// Every call site that resolves to `target`, as `(file, name_byte)` where
+    /// `name_byte` is the start of the callee's name token. Used by rename;
+    /// only sites that resolve to `target` are included.
     pub fn call_sites_of(&self, target: &str) -> Vec<(String, usize)> {
+        self.call_refs_of(target).into_iter().map(|(f, at, _)| (f, at)).collect()
+    }
+
+    /// Like `call_sites_of`, plus each call's receiver name (`x` in `x.f()`).
+    pub fn call_refs_of(&self, target: &str) -> Vec<(String, usize, Option<String>)> {
         let Some(node) = self.graph.node(target) else { return Vec::new() };
         let name = node.name.clone();
         let table = SymbolTable::new(&self.graph);
@@ -448,20 +536,100 @@ impl Index {
         let mut out = Vec::new();
         let mut files: Vec<&String> = self.file_refs.keys().collect();
         files.sort();
+        let refs: Vec<&RawRef> = files
+            .iter()
+            .flat_map(|f| self.file_refs[f.as_str()].iter().filter(|r| r.name == name))
+            .collect();
+        for (r, res) in refs.iter().zip(resolve::resolve_refs(&table, &refs, &facts, &bases)) {
+            if res.map_or(false, |(_, to)| to == *target) {
+                out.push((r.file.clone(), r.name_byte, r.receiver.clone()));
+            }
+        }
+        out
+    }
+
+    /// Per-language call resolution counts: total call sites, resolved sites,
+    /// and unresolved sites classified by the number of same-named callable
+    /// candidates and whether the call is a method call.
+    pub fn resolution_audit(&self) -> std::collections::BTreeMap<&'static str, [usize; 6]> {
+        // [sites, resolved, not_in_repo, ambiguous_name, unknown_receiver, other]
+        let table = SymbolTable::new(&self.graph);
+        let facts = self.facts();
+        let (_, bases) = resolve::resolve_heritage(&table, &facts);
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        for n in self.graph.nodes().filter(|n| n.kind.is_callable()) {
+            *names.entry(n.name.as_str()).or_default() += 1;
+        }
+        let mut files: Vec<&String> = self.file_refs.keys().collect();
+        files.sort();
+        let refs: Vec<&RawRef> = files.iter().flat_map(|f| self.file_refs[f.as_str()].iter()).collect();
+        let mut out: std::collections::BTreeMap<&'static str, [usize; 6]> = Default::default();
+        for (r, res) in refs.iter().zip(resolve::resolve_refs(&table, &refs, &facts, &bases)) {
+            let row = out.entry(r.lang).or_default();
+            row[0] += 1;
+            if res.is_some() {
+                row[1] += 1;
+                continue;
+            }
+            let cands = names.get(r.name.as_str()).copied().unwrap_or(0);
+            let slot = if cands == 0 {
+                2
+            } else if cands > 1 && !r.method {
+                3
+            } else if r.method {
+                4
+            } else {
+                5
+            };
+            row[slot] += 1;
+        }
+        out
+    }
+
+    /// Call sites named `name` that did not resolve to any symbol (for
+    /// example an ambiguous name or an unknown receiver type), as
+    /// `(file, site_byte)`.
+    pub fn unresolved_calls_named(&self, name: &str) -> Vec<(String, usize)> {
+        let table = SymbolTable::new(&self.graph);
+        let facts = self.facts();
+        let (_, bases) = resolve::resolve_heritage(&table, &facts);
+        let mut out = Vec::new();
+        let mut files: Vec<&String> = self.file_refs.keys().collect();
+        files.sort();
+        let refs: Vec<&RawRef> = files
+            .iter()
+            .flat_map(|f| self.file_refs[f.as_str()].iter().filter(|r| r.name == name))
+            .collect();
+        for (r, res) in refs.iter().zip(resolve::resolve_refs(&table, &refs, &facts, &bases)) {
+            if res.is_none() {
+                out.push((r.file.clone(), r.site_byte));
+            }
+        }
+        out
+    }
+
+    /// Import statements that bring in exactly `target`, as `(file,
+    /// name_byte)` of the imported-name token. Another module's same-named
+    /// symbol, the module path itself, and aliases are never included.
+    pub fn import_sites_of(&self, target: &str) -> Vec<(String, usize)> {
+        let Some(node) = self.graph.node(target) else { return Vec::new() };
+        let table = SymbolTable::new(&self.graph);
+        let facts = self.facts();
+        let mut out = Vec::new();
+        let mut files: Vec<&String> = self.file_imports.keys().collect();
+        files.sort();
         for file in files {
-            for r in self.file_refs[file.as_str()].iter().filter(|r| r.name == name) {
-                if let Some((_, to)) = resolve::resolve_ref(&table, r, &facts, &bases) {
-                    if to == *target {
-                        out.push((file.clone(), r.site_byte));
-                    }
+            for imp in self.file_imports[file.as_str()].iter().filter(|i| i.target == node.name) {
+                let Some(byte) = imp.name_byte else { continue };
+                if resolve::import_target(&table, &facts, file, imp).as_deref() == Some(target) {
+                    out.push((file.clone(), byte));
                 }
             }
         }
         out
     }
 
-    /// Files whose import facts bind `name` — rename rewrites their import
-    /// statements too.
+    /// Files with an import whose local name or target is `name`, sorted.
     pub fn files_importing(&self, name: &str) -> Vec<String> {
         let mut out: Vec<String> = self
             .file_imports
@@ -473,7 +641,66 @@ impl Index {
         out
     }
 
-    /// Merge one file's extraction output into the graph and side tables.
+    /// Rebuilds the directory skeleton from the current file set: one Dir node
+    /// per directory (id `src/app/`) and CONTAINS edges dir -> subdir and
+    /// dir -> file. Stale Dir nodes are removed.
+    fn rebuild_skeleton(&mut self) {
+        let files: Vec<String> = self.digests.entries().into_iter().map(|(f, _)| f).collect();
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        let mut links: Vec<(String, String)> = Vec::new(); // (dir id, child id)
+        let mut entries: HashMap<String, usize> = HashMap::new();
+        for f in &files {
+            let mut child = f.clone();
+            let mut path = f.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                let dir_id = format!("{parent}/");
+                let first_visit = dirs.insert(dir_id.clone());
+                links.push((dir_id.clone(), child.clone()));
+                *entries.entry(dir_id.clone()).or_default() += 1;
+                if !first_visit {
+                    break; // ancestors were linked when this dir was first seen
+                }
+                child = dir_id;
+                path = parent;
+            }
+        }
+
+        let stale: Vec<String> = self
+            .graph
+            .nodes()
+            .filter(|n| n.kind == SymbolKind::Dir && !dirs.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        for d in stale {
+            self.graph.remove_file(&d);
+        }
+        self.graph.retain_edges(|e| !(e.kind == EdgeKind::Contains && is_dir_id(&e.from)));
+
+        for d in &dirs {
+            let name = d.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            let n = entries.get(d).copied().unwrap_or(0);
+            self.graph.add_node(Node {
+                id: d.clone(),
+                kind: SymbolKind::Dir,
+                name,
+                file: d.clone(),
+                span: Span { start_byte: 0, end_byte: 0, start_line: 0, end_line: 0 },
+                signature: format!("directory, {n} entries"),
+                body: String::new(),
+                decl_byte: 0,
+                ret_type: String::new(),
+                content_hash: [0; 32],
+                lang: lang::DIR_LANG,
+            });
+        }
+        links.sort();
+        links.dedup();
+        for (dir, child) in links {
+            self.graph.add_edge(Edge { from: dir, to: child, kind: EdgeKind::Contains });
+        }
+    }
+
+    /// Merges one file's extraction output into the graph and side tables.
     fn absorb_artifacts(&mut self, rel: String, art: FileArtifacts) {
         for node in art.nodes {
             self.graph.add_node(node);
@@ -489,6 +716,52 @@ impl Index {
         self.file_style_refs.insert(rel, art.style_refs);
     }
 
+    /// Python source roots of the current file set.
+    fn python_roots(&self) -> BTreeSet<String> {
+        let files: Vec<String> = self
+            .digests
+            .entries()
+            .into_iter()
+            .map(|(f, _)| f)
+            .filter(|f| lang::detect(Path::new(f)).map_or(false, |l| l.name == "python"))
+            .collect();
+        resolve::python_source_roots(files.iter().map(String::as_str))
+    }
+
+    /// Names whose meaning as a type source may have changed, and field
+    /// names whose type may have changed. Starts from `affected` and adds
+    /// every function whose declared return type is such a name, until
+    /// nothing grows; a field is added when one of its bindings names such a
+    /// name, or when a touched file binds it (`fields` on entry).
+    fn type_dependencies(
+        &self,
+        affected: &HashSet<String>,
+        mut fields: HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut names = affected.clone();
+        loop {
+            let mut grew = false;
+            for n in self.graph.nodes() {
+                if !n.ret_type.is_empty() && names.contains(&n.ret_type) && names.insert(n.name.clone()) {
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for bindings in self.file_bindings.values() {
+            for b in bindings {
+                if let Some(field) = field_name(&b.var) {
+                    if !fields.contains(field) && binding_names(b).any(|n| names.contains(n)) {
+                        fields.insert(field.to_string());
+                    }
+                }
+            }
+        }
+        (names, fields)
+    }
+
     fn remove_facts(&mut self, file: &str) {
         self.file_refs.remove(file);
         self.file_imports.remove(file);
@@ -497,6 +770,52 @@ impl Index {
         self.file_reexports.remove(file);
         self.file_style_refs.remove(file);
     }
+}
+
+/// Text files larger than this get a File node without their text.
+const TEXT_BODY_CAP: u64 = 512 * 1024;
+
+fn is_dir_id(id: &str) -> bool {
+    id.ends_with('/')
+}
+
+/// Change-detection digest of a file: a hash of its bytes, or for files over
+/// `walk::MAX_FILE_BYTES`, a hash of its size and mtime.
+fn digest_of(abs: &Path, size: u64, mtime_ns: i128) -> Option<[u8; 32]> {
+    if size > walk::MAX_FILE_BYTES {
+        return Some(hashing::hash_bytes(format!("stat:{size}:{mtime_ns}").as_bytes()));
+    }
+    fs::read(abs).ok().map(|b| hashing::hash_bytes(&b))
+}
+
+/// Reads and extracts one file: a supported language, a vendored/generated
+/// file, a plain text file, or a binary or oversized file (File node only).
+/// Returns `None` if the file cannot be read. The hash covers raw bytes so it
+/// matches `digest_of`, which `refresh` uses.
+fn load_file(abs: &Path, rel: &str, size: u64, mtime_ns: i128) -> Option<([u8; 32], FileArtifacts)> {
+    if size > walk::MAX_FILE_BYTES {
+        return Some((digest_of(abs, size, mtime_ns)?, extract::extract_opaque(rel, size)));
+    }
+    let bytes = fs::read(abs).ok()?;
+    let hash = hashing::hash_bytes(&bytes);
+    if walk::is_vendored(rel, Some(&bytes)) {
+        let mut art = extract::extract_opaque(rel, bytes.len() as u64);
+        if let Some(n) = art.nodes.first_mut() {
+            n.signature = format!("vendored/generated file, {} bytes (not indexed)", bytes.len());
+        }
+        return Some((hash, art));
+    }
+    if let Some(language) = lang::detect(abs) {
+        let source = String::from_utf8_lossy(&bytes);
+        return Some((hash, extract::extract(rel, language, &source)));
+    }
+    let is_text = !bytes.iter().take(8192).any(|&b| b == 0) && std::str::from_utf8(&bytes).is_ok();
+    let art = if is_text && (bytes.len() as u64) <= TEXT_BODY_CAP {
+        extract::extract_text(rel, std::str::from_utf8(&bytes).unwrap_or(""))
+    } else {
+        extract::extract_opaque(rel, bytes.len() as u64)
+    };
+    Some((hash, art))
 }
 
 fn stat_of(path: &Path) -> (i128, u64) {
@@ -514,8 +833,8 @@ fn stat_of(path: &Path) -> (i128, u64) {
     }
 }
 
-/// Does this type's inheritance chain — under the old *or* new structure —
-/// pass through any touched file? Depth-capped against cycles in broken code.
+/// Whether this type's inheritance chain, under the old or new structure,
+/// passes through any touched file. Limited to 8 levels.
 fn chain_touches(
     class_id: &str,
     old_bases: &ClassBases,
@@ -549,8 +868,20 @@ fn chain_touches(
     false
 }
 
-/// Stable resolution order: HashMap iteration is random, and edge vector order
-/// feeds query output order — sort so identical inputs give identical graphs.
+/// The field a `self.x` / `this.x` binding path names (`x`).
+fn field_name(var: &str) -> Option<&str> {
+    var.strip_prefix("self.")
+        .or_else(|| var.strip_prefix("this."))
+        .map(|rest| rest.split('.').next().unwrap_or(rest))
+}
+
+/// The names a binding's type source mentions: `~Repo.make` → `Repo`, `make`.
+fn binding_names(b: &Binding) -> impl Iterator<Item = &str> {
+    b.ctor.trim_start_matches('~').split('.').filter(|s| !s.is_empty())
+}
+
+/// Sorts refs by file and site byte so resolution order, and therefore edge
+/// order, is deterministic.
 fn sort_refs(refs: &mut [RawRef]) {
     refs.sort_by(|a, b| a.file.cmp(&b.file).then(a.site_byte.cmp(&b.site_byte)));
 }

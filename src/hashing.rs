@@ -1,10 +1,7 @@
 //! Content hashing for change detection.
 //!
-//! blake3 is used everywhere we need "did these bytes change?" — per symbol body
-//! (`Node.content_hash`) and per file (incremental re-index). It is the fastest
-//! cryptographic tree hash available and is what makes Cursor-style incremental
-//! indexing cheap: hash every file, compare to the previous run, only re-parse
-//! the ones whose digest moved.
+//! blake3 digests per symbol body (`Node.content_hash`) and per file. Comparing
+//! file digests against the previous run gives the set of files to re-parse.
 
 use std::collections::BTreeMap;
 
@@ -15,8 +12,7 @@ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 
 /// A snapshot of every indexed file's content digest.
 ///
-/// `BTreeMap` (sorted) so the repo root hash below is deterministic regardless
-/// of filesystem walk order.
+/// Sorted by path, so `root()` does not depend on walk order.
 #[derive(Debug, Clone, Default)]
 pub struct FileDigests {
     map: BTreeMap<String, [u8; 32]>,
@@ -41,13 +37,12 @@ impl FileDigests {
 
     /// Diff a fresh set of digests against this one.
     ///
-    /// Returns `(changed_or_added, deleted)` as owned path lists — exactly the
-    /// work an incremental re-index has to do.
+    /// Returns `(changed_or_added, deleted)` path lists.
     pub fn diff(&self, fresh: &FileDigests) -> (Vec<String>, Vec<String>) {
         let mut changed = Vec::new();
         for (path, digest) in &fresh.map {
             match self.map.get(path) {
-                Some(old) if old == digest => {} // unchanged, skip
+                Some(old) if old == digest => {} // unchanged
                 _ => changed.push(path.clone()),  // new or modified
             }
         }
@@ -60,8 +55,7 @@ impl FileDigests {
         (changed, deleted)
     }
 
-    /// A single root digest over the whole snapshot — a cheap "has anything at
-    /// all changed?" check before bothering to diff.
+    /// A single digest over all (path, digest) pairs.
     pub fn root(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         for (path, digest) in &self.map {

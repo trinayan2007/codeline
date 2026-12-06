@@ -1,23 +1,13 @@
-//! Stable symbol identity — the keystone of the whole design.
-//!
-//! An id is the symbol's *structural path*, never its bytes or its body:
+//! Symbol ids: `file#kind:name/kind:name`, the symbol's structural path.
 //!
 //! ```text
 //!   src/auth/service.ts#class:AuthService/method:login
 //!   └── file ──────────┘ └── scope segments (kind:name), '/'-joined ──┘
 //! ```
 //!
-//! Why this exact shape:
-//!   * Editing `login`'s body does not touch the path → **id is stable**, so
-//!     every CALLS edge pointing at it survives the edit. This is the property
-//!     read-only indexes cannot have.
-//!   * Inserting code above it shifts every byte range but not the path → stable.
-//!   * Renaming changes the path — deliberately. The write layer treats a rename
-//!     as a remap, not a delete+add.
-//!
-//! Collisions (two same-named things in one scope — e.g. two arrow functions
-//! bound to the same name, or overloads) are disambiguated with a `$n` suffix on
-//! the colliding segment, assigned in document order so it is deterministic.
+//! Ids do not change when a body is edited or code above shifts; renaming
+//! changes the id. Kind tags come from `SymbolKind::tag` and are a wire format.
+//! Same-named siblings get a `$n` suffix in document order (see `disambiguate`).
 
 use crate::types::SymbolKind;
 
@@ -37,7 +27,7 @@ pub struct Segment {
 
 /// Build an id from a file path and its (already disambiguated) scope chain.
 ///
-/// The scope chain is outermost-first: `[Class:AuthService, Method:login]`.
+/// The scope chain is outermost-first: `[class:AuthService, method:login]`.
 pub fn make_id(file: &str, scope: &[Segment]) -> String {
     let mut s = String::with_capacity(file.len() + scope.len() * 16);
     s.push_str(file);
@@ -53,15 +43,14 @@ pub fn make_id(file: &str, scope: &[Segment]) -> String {
     s
 }
 
-/// Return the id of the enclosing scope (drop the last segment), if any.
+/// The id of the enclosing symbol (drops the last segment). `None` for a
+/// top-level symbol or an id without `#`.
 /// `src/a.ts#class:A/method:b` → `src/a.ts#class:A`.
 pub fn parent_of(id: &str) -> Option<&str> {
     let (file, chain) = id.split_once(FILE_SEP)?;
     let last = chain.rfind(SCOPE_SEP);
     match last {
-        // has a '/', parent keeps everything before it
         Some(idx) => Some(&id[..file.len() + 1 + idx]),
-        // single segment → parent is the file itself (no node for it here)
         None if chain.is_empty() => None,
         None => None,
     }
@@ -75,8 +64,7 @@ pub fn file_of(id: &str) -> Option<&str> {
 /// Given a base name and the set of names already used *in this exact scope*,
 /// return a unique name, appending `$1`, `$2`, ... only when needed.
 ///
-/// `used` should be scoped to the parent — collisions only matter among
-/// siblings, so unrelated same-named symbols elsewhere never get a suffix.
+/// `used` holds the names already taken among the symbol's siblings.
 pub fn disambiguate(base: &str, used: &mut std::collections::HashSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();

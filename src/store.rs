@@ -1,13 +1,11 @@
 //! On-disk snapshot of a built index, for warm starts.
 //!
-//! `Index::save` serializes everything derived (nodes, edges, per-file facts,
-//! digests, stats) to `.sharingan/index.json` inside the repo. `Index::load`
-//! restores it and the caller runs one `refresh()` — with the mtime fast-path
-//! that's a stat sweep, not a re-parse. Cold start becomes warm start.
-//!
-//! The snapshot is a **cache**, never truth: any load problem (version bump,
-//! unknown language, corrupt file) returns `None` and the caller rebuilds
-//! from source. Deleting `.sharingan/` is always safe.
+//! `Index::save` serializes nodes, edges, per-file facts, digests, and stats to
+//! `.sharingan/index.json` inside the repo. `Index::load` restores it; the
+//! caller then runs `refresh()`, which skips files whose mtime and size are
+//! unchanged. The snapshot is a cache: any load problem (version mismatch,
+//! unknown language, corrupt file) returns `None` and the caller rebuilds from
+//! source. Deleting `.sharingan/` is safe.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +13,10 @@ use crate::extract::{Binding, Heritage, Import, RawRef, Reexport};
 use crate::types::{Edge, Node, Span, SymbolKind};
 use crate::lang;
 
-/// Bump whenever the shape of anything below changes — OR the id scheme, or
-/// resolution semantics: a warm-started stale graph would never self-heal
-/// because unchanged files skip re-extraction. Stale caches rebuild.
-pub const SNAPSHOT_VERSION: u32 = 4;
+/// Snapshot format version. Must be bumped when any type below, the id scheme,
+/// or resolution semantics change: unchanged files are not re-extracted on
+/// load, so a stale snapshot would otherwise persist. Mismatched versions rebuild.
+pub const SNAPSHOT_VERSION: u32 = 13;
 
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
@@ -46,6 +44,8 @@ pub struct NodeDto {
     pub span: Span,
     pub signature: String,
     pub body: String,
+    pub decl_byte: usize,
+    pub ret_type: String,
     pub content_hash: [u8; 32],
     pub lang: String,
 }
@@ -60,6 +60,8 @@ impl NodeDto {
             span: n.span,
             signature: n.signature.clone(),
             body: n.body.clone(),
+            decl_byte: n.decl_byte,
+            ret_type: n.ret_type.clone(),
             content_hash: n.content_hash,
             lang: n.lang.to_string(),
         }
@@ -67,7 +69,7 @@ impl NodeDto {
 
     /// `None` if the language is no longer in the registry — caller rebuilds.
     pub fn into_node(self) -> Option<Node> {
-        let lang = lang::by_name(&self.lang)?.name;
+        let lang = lang::intern(&self.lang)?;
         Some(Node {
             id: self.id,
             kind: self.kind,
@@ -76,6 +78,8 @@ impl NodeDto {
             span: self.span,
             signature: self.signature,
             body: self.body,
+            decl_byte: self.decl_byte,
+            ret_type: self.ret_type,
             content_hash: self.content_hash,
             lang,
         })
@@ -90,6 +94,7 @@ pub struct RefDto {
     pub lang: String,
     pub method: bool,
     pub receiver: Option<String>,
+    pub name_byte: usize,
 }
 
 impl RefDto {
@@ -101,6 +106,7 @@ impl RefDto {
             lang: r.lang.to_string(),
             method: r.method,
             receiver: r.receiver.clone(),
+            name_byte: r.name_byte,
         }
     }
 
@@ -113,6 +119,7 @@ impl RefDto {
             lang,
             method: self.method,
             receiver: self.receiver,
+            name_byte: self.name_byte,
         })
     }
 }
@@ -122,14 +129,24 @@ pub struct ImportDto {
     pub name: String,
     pub target: String,
     pub module: Option<String>,
+    pub site_byte: usize,
+    pub name_byte: Option<usize>,
+    pub whole_module: bool,
 }
 
 impl ImportDto {
     pub fn from_import(i: &Import) -> ImportDto {
-        ImportDto { name: i.name.clone(), target: i.target.clone(), module: i.module.clone() }
+        ImportDto {
+            name: i.name.clone(),
+            target: i.target.clone(),
+            module: i.module.clone(),
+            site_byte: i.site_byte,
+            name_byte: i.name_byte,
+            whole_module: i.whole_module,
+        }
     }
     pub fn into_import(self) -> Import {
-        Import { name: self.name, target: self.target, module: self.module }
+        Import { name: self.name, target: self.target, module: self.module, site_byte: self.site_byte, name_byte: self.name_byte, whole_module: self.whole_module }
     }
 }
 
@@ -154,14 +171,28 @@ pub struct BindingDto {
     pub var: String,
     pub ctor: String,
     pub site_byte: usize,
+    pub block_start: usize,
+    pub block_end: usize,
 }
 
 impl BindingDto {
     pub fn from_binding(b: &Binding) -> BindingDto {
-        BindingDto { var: b.var.clone(), ctor: b.ctor.clone(), site_byte: b.site_byte }
+        BindingDto {
+            var: b.var.clone(),
+            ctor: b.ctor.clone(),
+            site_byte: b.site_byte,
+            block_start: b.block_start,
+            block_end: b.block_end,
+        }
     }
     pub fn into_binding(self) -> Binding {
-        Binding { var: self.var, ctor: self.ctor, site_byte: self.site_byte }
+        Binding {
+            var: self.var,
+            ctor: self.ctor,
+            site_byte: self.site_byte,
+            block_start: self.block_start,
+            block_end: self.block_end,
+        }
     }
 }
 

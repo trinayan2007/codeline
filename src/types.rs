@@ -1,14 +1,9 @@
-//! Shared data model for the index.
-//!
-//! Everything downstream (extract, resolve, graph, and eventually the write
-//! layer) speaks in these types. Keep this module dependency-light.
+//! Shared data model for the index: symbol kinds, nodes, spans, and edges.
 
 use serde::{Deserialize, Serialize};
 
-/// A symbol's stable identity. See `identity.rs` for how it is constructed.
-///
-/// It is a human-readable string on purpose: it is stable across body edits,
-/// debuggable in logs, and usable directly as a map key without a side table.
+/// A symbol's stable identity, a human-readable structural path. See
+/// `identity.rs` for the format.
 pub type SymbolId = String;
 
 /// The kind of thing a node represents.
@@ -28,10 +23,21 @@ pub enum SymbolKind {
     /// under it; method lookup is name-based so `struct:Foo` and every
     /// `impl:Foo` act as one type.
     Impl,
-    /// A whole file. Currently unused as a node but reserved so the graph can
-    /// carry file-level nodes when the write layer needs them.
+    /// A whole file, containing its top-level regions. A parsed file's text
+    /// lives in its children; a file no grammar parses (`.yaml`, `.md`, `.sql`,
+    /// …) carries its whole text in this node.
     File,
-    /// A C/C++ `union`. Not a container — unions don't nest methods.
+    /// A directory. Contains directories and files.
+    Dir,
+    /// The top of a parsed file: imports, package/module declarations,
+    /// `#include`s, module docstrings, leading comments. One per file at most.
+    Heading,
+    /// Top-level code that belongs to no symbol: constants, globals, the
+    /// `if __name__ == "__main__":` guard, setup calls, free-floating comment
+    /// banners. Named after the region it follows, so its id is stable as
+    /// long as its neighbour is.
+    Loose,
+    /// A C or Rust `union`. Not a container.
     Union,
     /// A CSS rule, named after its first class/id selector.
     Rule,
@@ -52,13 +58,38 @@ impl SymbolKind {
         )
     }
 
-    /// Can a plain by-name call site ever target this kind? CSS rules and C
-    /// unions can share a name with a function somewhere else in a totally
-    /// unrelated language in the same repo (`.btn` the CSS rule vs. `btn()`
-    /// the C function) — without this, resolution would treat the whole repo
-    /// as one global namespace instead of one per language.
+    /// Whether a by-name call site can target this kind. Excludes CSS rules,
+    /// unions, constants, skeleton nodes, and regions, so a call `btn()` never
+    /// resolves to a CSS rule `.btn`.
     pub fn is_callable(self) -> bool {
-        !matches!(self, SymbolKind::Rule | SymbolKind::Union)
+        !matches!(
+            self,
+            SymbolKind::Rule
+                | SymbolKind::Union
+                | SymbolKind::Constant
+                | SymbolKind::File
+                | SymbolKind::Dir
+                | SymbolKind::Heading
+                | SymbolKind::Loose
+        )
+    }
+
+    /// Skeleton nodes: the file system itself (dirs and files), as opposed to
+    /// code regions inside a file.
+    pub fn is_skeleton(self) -> bool {
+        matches!(self, SymbolKind::File | SymbolKind::Dir)
+    }
+
+    /// Regions of a file that are not named definitions: the heading and
+    /// loose top-level code. They can be read and edited, never renamed.
+    pub fn is_region(self) -> bool {
+        matches!(self, SymbolKind::Heading | SymbolKind::Loose)
+    }
+
+    /// A named definition (function, class, rule, …): the kinds a rename
+    /// applies to.
+    pub fn is_symbol(self) -> bool {
+        !self.is_skeleton() && !self.is_region()
     }
 
     /// Short, stable tag used inside a `SymbolId`. Changing these strings
@@ -77,6 +108,9 @@ impl SymbolKind {
             SymbolKind::TypeAlias => "type",
             SymbolKind::Impl => "impl",
             SymbolKind::File => "file",
+            SymbolKind::Dir => "dir",
+            SymbolKind::Heading => "heading",
+            SymbolKind::Loose => "loose",
             SymbolKind::Union => "union",
             SymbolKind::Rule => "rule",
         }
@@ -103,8 +137,8 @@ impl SymbolKind {
     }
 }
 
-/// A location inside a file. Byte offsets drive text splicing (the write layer);
-/// line numbers are for humans and agent-facing output.
+/// A location inside a file. Byte offsets are used for text splicing; line
+/// numbers are 1-based display positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub start_byte: usize,
@@ -114,19 +148,16 @@ pub struct Span {
 }
 
 impl Span {
-    /// Does this span strictly contain `byte`? Used for nesting and for finding
-    /// the enclosing symbol of a call site.
+    /// Whether `byte` lies in `[start_byte, end_byte)`.
     pub fn contains_byte(&self, byte: usize) -> bool {
         self.start_byte <= byte && byte < self.end_byte
     }
 }
 
-/// A code-bearing symbol node. This is the unit the AI reads and (later) writes.
+/// A graph node: a symbol, region, file, or directory, with its source text.
 ///
-/// Serialize-only: `lang` is a `&'static str` (interned from the registry), which
-/// can't be deserialized into a `'static` borrow. When we add an on-disk store,
-/// persistence will go through a small owned DTO rather than deserializing this
-/// type directly.
+/// Serialize-only: `lang` is an interned `&'static str` and cannot be
+/// deserialized. Snapshots go through `store::NodeDto`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Node {
     /// Stable identity (see `identity.rs`).
@@ -135,13 +166,22 @@ pub struct Node {
     pub name: String,
     /// Repo-relative path, forward-slashed even on Windows.
     pub file: String,
-    /// Where the symbol currently lives. Mutable across edits.
+    /// Current location in the file.
     pub span: Span,
-    /// First line of the definition — cheap context without the full body.
+    /// First line of the definition.
     pub signature: String,
-    /// The actual source text of this symbol. The "code inside the node."
+    /// Source text of the node.
     pub body: String,
-    /// blake3 of `body`. Lets us answer "did this change?" without a diff.
+    /// Where the declaration proper starts. `span` begins earlier when the
+    /// definition carries attachments (decorators, doc comments, `export`,
+    /// `#[derive]`); this points past them, at the line that names it.
+    pub decl_byte: usize,
+    /// For functions and methods: the declared return type, reduced to one
+    /// type name (`-> Optional[User]` → `User`, `Result<Graph>` → `Graph`,
+    /// `Self` kept as-is). Empty when undeclared or not a plain type. Used to
+    /// type variables assigned from a call.
+    pub ret_type: String,
+    /// blake3 hash of `body`.
     #[serde(with = "hex32")]
     pub content_hash: [u8; 32],
     pub lang: &'static str,
@@ -160,17 +200,14 @@ pub enum EdgeKind {
     Extends,
     /// Implementor → interface/trait.
     Implements,
-    /// Overriding method → the base-class method it shadows. Blast radius
-    /// traverses these both ways: dynamic dispatch means changing either end
-    /// can affect callers of the other.
+    /// Overriding method → the base-class method it overrides. Impact analysis
+    /// traverses these in both directions.
     Overrides,
 }
 
-/// A directed relationship between two symbols. There is no confidence score:
-/// an edge means the resolver is *certain* this is the target. Anything
-/// ambiguous — a name matching several candidates with no signal to pick
-/// between them — produces no edge at all rather than a guess. See
-/// `resolve.rs` for the refusal rules that keep this true.
+/// A directed relationship between two symbols. The resolver emits an edge only
+/// when the target is unambiguous; ambiguous references produce no edge (see
+/// `resolve.rs`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub from: SymbolId,
@@ -190,8 +227,7 @@ mod hex32 {
         s.serialize_str(&out)
     }
 
-    // Unused today (Node is serialize-only), kept so the `with` module is
-    // complete for when an owned DTO round-trips hashes.
+    // Required by `#[serde(with)]` for completeness; `Node` is serialize-only.
     #[allow(dead_code)]
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
         let s = String::deserialize(d)?;

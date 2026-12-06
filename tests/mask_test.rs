@@ -1,6 +1,6 @@
-//! End-to-end tests of the mask: the write-through editing surface.
-//! These prove the thesis — edits flow through the graph, land in real files,
-//! and the graph is already current afterwards.
+//! End-to-end tests of the mask, the write-through editing layer: edits go
+//! through the graph, are written to real files, and the graph is up to date
+//! afterwards.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,13 +52,13 @@ fn replace_body_edits_disk_updates_graph_and_reports_impact() {
     let on_disk = fs::read_to_string(root.join("a.py")).unwrap();
     assert!(on_disk.contains("return 42"), "edit must land on disk");
 
-    // Graph is already current — same id, new body, new hash.
+    // The graph is updated: same id, new body, new hash.
     let node = mask.index.graph.node("a.py#fn:helper").unwrap();
     assert!(node.body.contains("return 42"));
     let new_hash = receipt.new_hash.as_deref().expect("receipt must carry the new hash");
     assert_ne!(new_hash, view.content_hash, "hash must change with the body");
 
-    // The receipt warns us who is affected — caller() must be in the radius.
+    // The receipt lists affected nodes; caller() must be in the blast radius.
     assert!(
         receipt.impact.iter().any(|h| h.id == "b.py#fn:caller"),
         "blast radius must arrive with the edit receipt"
@@ -99,7 +99,7 @@ fn rename_rewrites_definition_callsite_and_import() {
     assert!(b.contains("return compute()"), "call site renamed: {b}");
     assert!(!b.contains("helper"), "no stale references left: {b}");
 
-    // And the graph rewired itself in the same transaction.
+    // The graph edges are updated in the same transaction.
     let edges = mask.index.graph.out_edges("b.py#fn:caller");
     let call = edges.iter().find(|e| e.kind == EdgeKind::Calls).unwrap();
     assert_eq!(call.to, "a.py#fn:compute");
@@ -120,7 +120,7 @@ fn undo_restores_previous_transaction() {
     let restored = mask.undo().unwrap();
     assert_eq!(restored, vec!["a.py".to_string()]);
     assert_eq!(fs::read_to_string(root.join("a.py")).unwrap(), before);
-    // Graph reconciled back too.
+    // The graph is reverted too.
     assert!(mask.index.graph.node("a.py#fn:helper").unwrap().body.contains("return 1"));
 }
 
@@ -148,18 +148,18 @@ fn human_edits_are_reconciled_before_any_operation() {
     two_file_repo(&root);
     let mut mask = Mask::open(&root).unwrap();
 
-    // A human (or git pull) edits a file behind the mask's back.
+    // The file is changed outside the mask (by hand or by git pull).
     write(
         &root,
         "a.py",
         "def helper():\n    return 1\n\ndef human_added():\n    return 'hi'\n",
     );
 
-    // The next mask operation must see the human's work — read-repair.
+    // The next mask operation picks up the external change (read-repair).
     let hits = mask.search("human_added", 10).unwrap();
     assert_eq!(hits.len(), 1, "read-repair must pick up external edits");
 
-    // And editing through the mask still works against the fresh truth.
+    // Editing through the mask works against the updated content.
     let view = mask.read("a.py#fn:human_added").unwrap();
     let receipt = mask
         .replace_body(
@@ -183,7 +183,7 @@ fn bm25_search_finds_body_words_and_split_identifiers() {
     write(&root, "other.py", "def unrelated():\n    return 0\n");
     let mut mask = Mask::open(&root).unwrap();
 
-    // A body-only word: substring matching over names would miss it.
+    // A word that appears only in the body, not in any name.
     let hits = mask.search("backoff", 10).unwrap();
     assert!(
         hits.iter().any(|h| h.id == "net.py#fn:send_with_retry"),
@@ -204,7 +204,7 @@ fn warm_start_loads_snapshot_and_stays_correct() {
     drop(Mask::open(&root).unwrap());
     assert!(root.join(".sharingan").join("index.json").exists());
 
-    // Second open warm-starts — and must still see subsequent human edits.
+    // The second open loads the snapshot and still sees later external edits.
     write(&root, "c.py", "def newcomer():\n    return 3\n");
     let mut mask = Mask::open(&root).unwrap();
     let hits = mask.search("newcomer", 5).unwrap();
@@ -229,7 +229,7 @@ fn replace_body_rejects_syntax_errors_before_writing() {
         "error should explain why: {err}"
     );
 
-    // Nothing should have been written, and there's nothing to undo.
+    // Nothing is written, and there is nothing to undo.
     let after = fs::read(root.join("a.py")).unwrap();
     assert_eq!(before, after, "file must be untouched when the edit is rejected");
     assert!(!mask.undo_available(), "a rejected edit must not open an undo transaction");
@@ -264,10 +264,9 @@ fn replace_body_that_destroys_the_symbol_is_reported_as_failed() {
     let mut mask = Mask::open(&root).unwrap();
 
     let view = mask.read("a.py#fn:helper").unwrap();
-    // Comment out the def line entirely — nothing parses as a symbol here
-    // anymore. The write still lands on disk (CAS checks "did you read the
-    // current body", not syntax), but the receipt must say so honestly
-    // instead of misreporting it as a rename.
+    // Commenting out the def line leaves no symbol. The write still lands on
+    // disk (the hash check is about the current body, not syntax), but the
+    // receipt reports failure rather than a rename.
     let receipt = mask
         .replace_body(
             "a.py#fn:helper",

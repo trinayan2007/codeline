@@ -1,6 +1,5 @@
-//! `sharingan` CLI — a thin driver over the indexing core, enough to see the
-//! engine work end to end. The real consumer will be an MCP server on top of
-//! `Index`/`Graph`; this is for humans and smoke tests.
+//! `sharingan` CLI: index inspection commands, the MCP server (`serve`),
+//! the web UI (`serve-web`), repo setup (`init`), and token usage (`stats`).
 
 use std::path::PathBuf;
 
@@ -9,7 +8,7 @@ use clap::{Parser, Subcommand};
 use sharingan::Index;
 
 #[derive(Parser)]
-#[command(name = "sharingan", version, about = "Write-through code intelligence — indexing core")]
+#[command(name = "sharingan", version, about = "Code graph and guarded edits for AI coding agents (MCP server and CLI)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -19,7 +18,7 @@ struct Cli {
 enum Cmd {
     /// Index a directory and print stats.
     Index { path: PathBuf },
-    /// Blast radius: everything that transitively CALLS a symbol id.
+    /// List everything that transitively calls a symbol.
     Impact {
         path: PathBuf,
         /// Exact symbol id, e.g. `src/auth.ts#class:AuthService/method:login`.
@@ -27,26 +26,52 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         depth: u32,
     },
-    /// 360° view of a symbol: signature, callers, callees, children (JSON).
+    /// Show a symbol's signature, callers, callees, and children as JSON.
     Context { path: PathBuf, symbol: String },
-    /// List every symbol id (handy for finding the exact id to query).
+    /// Report call resolution per language and why unresolved calls were not linked.
+    Audit {
+        path: PathBuf,
+        /// Print this many linked call sites (evenly spaced) with their call
+        /// expression and target, instead of the summary table.
+        #[arg(long, default_value_t = 0)]
+        sample: usize,
+        /// Only sample call sites in files of this language (e.g. python).
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// List every symbol id.
     Symbols { path: PathBuf },
     /// Dump every node as JSON.
     Dump { path: PathBuf },
-    /// Serve the mask over MCP. Default: stdio (Claude Desktop, Claude Code,
-    /// Cursor). With --http: streamable HTTP for ChatGPT connectors (put a
-    /// cloudflared/ngrok tunnel in front; add --token for auth).
+    /// Serve the index over MCP. Default: stdio. With --http: streamable HTTP
+    /// on the given port; a bearer token is always required.
     Serve {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Serve over HTTP on this port instead of stdio.
         #[arg(long)]
         http: Option<u16>,
-        /// Require `Authorization: Bearer <token>` on HTTP requests.
+        /// Bearer token HTTP clients must send. Generated and printed when omitted.
         #[arg(long)]
         token: Option<String>,
     },
-    /// Serve the interactive web UI and API
+    /// Set up a repo for MCP clients: writes (merges) .mcp.json.
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Also add a short "use the sharingan tools" section to CLAUDE.md.
+        #[arg(long)]
+        claude_md: bool,
+        /// Also add .sharingan/ to .gitignore.
+        #[arg(long)]
+        gitignore: bool,
+    },
+    /// Show token usage recorded for Sharingan tool calls.
+    Stats {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Serve the interactive web UI and API.
     ServeWeb {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -58,6 +83,55 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Audit { path, sample, lang } => {
+            if sample > 0 {
+                let mask = sharingan::Mask::open(&path)?;
+                let g = &mask.index.graph;
+                let mut targets: Vec<&str> = g
+                    .edges()
+                    .filter(|e| e.kind == sharingan::EdgeKind::Calls)
+                    .map(|e| e.to.as_str())
+                    .collect();
+                targets.sort();
+                targets.dedup();
+                let mut sites = Vec::new();
+                for t in targets {
+                    if lang.as_deref().map_or(true, |l| g.node(t).map_or(false, |n| n.lang == l)) {
+                        for s in mask.call_sites(t) {
+                            sites.push((s, t.to_string()));
+                        }
+                    }
+                }
+                let step = (sites.len() / sample).max(1);
+                println!("{} linked call sites; showing every {}th", sites.len(), step);
+                for (i, (s, t)) in sites.iter().enumerate().filter(|(i, _)| i % step == 0).take(sample) {
+                    println!("[{i}] {}:{}  {}\n      -> {t}", s.file, s.line, s.text);
+                }
+                return Ok(());
+            }
+            let index = Index::build(&path)?;
+            println!(
+                "{:<11} {:>7} {:>9} {:>12} {:>10} {:>13} {:>6}",
+                "language", "calls", "resolved", "not in repo", "ambiguous", "untyped recv", "other"
+            );
+            let mut tot = [0usize; 6];
+            for (lang, r) in index.resolution_audit() {
+                for i in 0..6 {
+                    tot[i] += r[i];
+                }
+                let pct = |n: usize| format!("{n} ({:.0}%)", 100.0 * n as f64 / r[0].max(1) as f64);
+                println!(
+                    "{:<11} {:>7} {:>9} {:>12} {:>10} {:>13} {:>6}",
+                    lang, r[0], pct(r[1]), pct(r[2]), pct(r[3]), pct(r[4]), pct(r[5])
+                );
+            }
+            let pct = |n: usize| format!("{n} ({:.0}%)", 100.0 * n as f64 / tot[0].max(1) as f64);
+            println!(
+                "{:<11} {:>7} {:>9} {:>12} {:>10} {:>13} {:>6}",
+                "all", tot[0], pct(tot[1]), pct(tot[2]), pct(tot[3]), pct(tot[4]), pct(tot[5])
+            );
+            println!("not in repo = builtin/library calls (correctly unlinked); ambiguous = a bare name with several repo definitions; untyped recv = obj.method() whose receiver type is unknown");
+        }
         Cmd::Index { path } => {
             let t = std::time::Instant::now();
             let index = Index::build(&path)?;
@@ -101,13 +175,19 @@ fn main() -> Result<()> {
         Cmd::Dump { path } => {
             let index = Index::build(&path)?;
             let mut nodes: Vec<_> = index.graph.nodes().collect();
-            nodes.sort_by(|a, b| a.id.cmp(&b.id)); // stable output for diffing
+            nodes.sort_by(|a, b| a.id.cmp(&b.id)); // stable output order
             println!("{}", serde_json::to_string_pretty(&nodes)?);
         }
         Cmd::Serve { path, http, token } => match http {
             Some(port) => sharingan::mcp::serve_http(&path, port, token)?,
             None => sharingan::mcp::serve(&path)?,
         },
+        Cmd::Init { path, claude_md, gitignore } => {
+            println!("{}", sharingan::usage::init(&path, claude_md, gitignore)?);
+        }
+        Cmd::Stats { path } => {
+            print!("{}", sharingan::usage::stats(&path)?);
+        }
         Cmd::ServeWeb { path, port } => {
             sharingan::web_server::serve(&path, port)?;
         }

@@ -1,21 +1,15 @@
-//! MCP server — the door through which any AI (Claude, ChatGPT, Cursor,
-//! anything MCP) sees and edits the codebase through the mask.
+//! MCP server: exposes the mask's read and edit tools over JSON-RPC 2.0.
 //!
-//! Two transports, one dispatch:
-//!   * **stdio** — newline-delimited JSON-RPC; what Claude Desktop, Claude
-//!     Code, and Cursor launch locally.
-//!   * **streamable HTTP** — a single POST endpoint returning
-//!     `application/json`; what ChatGPT's custom connectors require (expose it
-//!     with a cloudflared/ngrok tunnel). Optional bearer-token auth.
-//!
-//! Hand-rolled JSON-RPC 2.0 on purpose: it's a few dozen lines with serde,
-//! no SDK dependency, no version churn, still one binary.
+//! Transports, sharing one dispatch:
+//!   * stdio: newline-delimited JSON-RPC.
+//!   * streamable HTTP: a single POST endpoint on 127.0.0.1 returning
+//!     `application/json`, with required bearer-token auth.
 //!
 //! Protocol notes:
-//!   * stdout carries ONLY protocol messages; all logging goes to stderr.
+//!   * stdout carries only protocol messages; all logging goes to stderr.
 //!   * Notifications (no `id`) get no response (HTTP: 202 Accepted).
-//!   * We advertise only `tools`; `resources/list` and `prompts/list` are
-//!     answered with empty lists because some clients probe them anyway.
+//!   * Only `tools` is advertised; `resources/list` and `prompts/list` are
+//!     answered with empty lists for clients that probe them.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -24,8 +18,9 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::mask::Mask;
+use crate::netguard;
 
-/// Handle one JSON-RPC message. `None` = notification, no reply owed.
+/// Handles one JSON-RPC message. Returns `None` for notifications.
 fn handle_message(mask: &mut Mask, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -50,20 +45,51 @@ fn handle_message(mask: &mut Mask, msg: &Value) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(mask, name, &args) {
-                Ok(text) => ok(&id, json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
-                Err(e) => ok(&id, json!({
-                    "content": [{ "type": "text", "text": format!("error: {e}") }],
-                    "isError": true
-                })),
-            }
+            let started = std::time::Instant::now();
+            let result = crate::text::call_tool_text(mask, name, &args);
+            let (text, is_error) = match result {
+                Ok(text) => (text, false),
+                Err(e) => (format!("error: {e}"), true),
+            };
+            // For code-reading calls, also record the size of the files the
+            // returned nodes belong to; `sharingan stats` reports both.
+            let whole = match name {
+                "read" | "context" | "outline" => code_file_bytes(mask, &args),
+                _ => None,
+            };
+            crate::usage::log(mask.root(), name, text.len(), started.elapsed().as_millis(), !is_error, whole);
+            ok(&id, json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error
+            }))
         }
         other => err(&id, -32601, &format!("method not found: {other}")),
     };
     Some(reply)
+}
+
+/// Total size of the distinct files containing the nodes named in `args`.
+/// `None` if a name does not resolve or names a directory.
+fn code_file_bytes(mask: &Mask, args: &Value) -> Option<usize> {
+    let names: Vec<String> = match (args.get("symbol"), args.get("symbols"), args.get("path")) {
+        (Some(Value::Array(a)), _, _) | (_, Some(Value::Array(a)), _) => {
+            a.iter().filter_map(Value::as_str).map(str::to_string).collect()
+        }
+        (Some(Value::String(one)), _, _) | (_, _, Some(Value::String(one))) => vec![one.clone()],
+        _ => return None,
+    };
+    let mut files: Vec<String> = Vec::new();
+    for n in names {
+        let id = mask.resolve(&n).ok()?;
+        let node = mask.index.graph.node(&id)?;
+        if node.kind == crate::types::SymbolKind::Dir {
+            return None;
+        }
+        if !files.contains(&node.file) {
+            files.push(node.file.clone());
+        }
+    }
+    Some(files.iter().filter_map(|f| mask.index.graph.node(f)).map(|f| f.span.end_byte).sum())
 }
 
 fn open_mask(root: &Path) -> Result<Mask> {
@@ -77,26 +103,23 @@ fn open_mask(root: &Path) -> Result<Mask> {
     Ok(mask)
 }
 
-/// stdio transport: what local MCP clients launch.
+/// Serves MCP over stdio, one JSON-RPC message per line.
 pub fn serve(root: &Path) -> Result<()> {
     let mut mask = open_mask(root)?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let line = line?;
-        // Tolerate a UTF-8 BOM from less careful clients/shells.
+        // Strip a leading UTF-8 BOM.
         let line = line.trim_start_matches('\u{feff}');
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("sharingan: bad JSON on stdin: {e}");
-                continue;
-            }
+        let reply = match serde_json::from_str::<Value>(line) {
+            Ok(msg) => dispatch(&mut mask, &msg),
+            Err(e) => Some(err(&Value::Null, -32700, &format!("parse error: {e}"))),
         };
-        if let Some(reply) = handle_message(&mut mask, &msg) {
+        if let Some(reply) = reply {
             let mut out = stdout.lock();
             serde_json::to_writer(&mut out, &reply)?;
             out.write_all(b"\n")?;
@@ -106,62 +129,66 @@ pub fn serve(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Streamable-HTTP transport: one POST endpoint, JSON in, JSON out. This is
-/// what ChatGPT custom connectors speak — put a tunnel in front and paste the
-/// URL into ChatGPT's developer-mode connector settings.
+/// Serves MCP over streamable HTTP on 127.0.0.1:`port`: POST only, JSON in,
+/// JSON out.
+///
+/// A bearer token is always required because the tools can edit files.
+/// If `token` is `None` or blank, a random one is generated and printed to
+/// stderr.
 pub fn serve_http(root: &Path, port: u16, token: Option<String>) -> Result<()> {
     let mut mask = open_mask(root)?;
+    let token = token.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+        let t = netguard::random_token();
+        eprintln!("sharingan: no --token given; generated one for this run:\n  {t}");
+        t
+    });
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .map_err(|e| anyhow::anyhow!("cannot bind 127.0.0.1:{port}: {e}"))?;
-    eprintln!("sharingan: MCP over http://127.0.0.1:{port}/mcp (auth: {})",
-        if token.is_some() { "bearer token" } else { "none — tunnel with care" });
+    eprintln!("sharingan: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`)");
 
     for mut request in server.incoming_requests() {
-        let cors = [
-            header("Access-Control-Allow-Origin", "*"),
-            header("Access-Control-Allow-Methods", "POST, OPTIONS"),
-            header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version"),
-        ];
-
-        // Browser preflight.
-        if request.method() == &tiny_http::Method::Options {
-            respond(request, 204, "", &cors);
-            continue;
-        }
         if request.method() != &tiny_http::Method::Post {
-            respond(request, 405, r#"{"error":"POST only"}"#, &cors);
+            respond(request, 405, r#"{"error":"POST only"}"#, &[]);
             continue;
         }
-        // Bearer auth, when configured.
-        if let Some(expected) = &token {
-            let authed = request.headers().iter().any(|h| {
-                h.field.as_str().as_str().eq_ignore_ascii_case("authorization")
-                    && h.value.as_str().trim() == format!("Bearer {expected}")
-            });
-            if !authed {
-                respond(request, 401, r#"{"error":"unauthorized"}"#, &cors);
-                continue;
-            }
-        }
-
-        let mut body = String::new();
-        if request.as_reader().read_to_string(&mut body).is_err() {
-            respond(request, 400, r#"{"error":"unreadable body"}"#, &cors);
+        if !netguard::bearer_ok(&request, &token) {
+            respond(request, 401, r#"{"error":"unauthorized"}"#, &[]);
             continue;
         }
-        let msg: Value = match serde_json::from_str(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                respond(request, 400, &format!(r#"{{"error":"bad JSON: {e}"}}"#), &cors);
-                continue;
-            }
+        if !netguard::is_json(&request) {
+            respond(request, 415, r#"{"error":"Content-Type must be application/json"}"#, &[]);
+            continue;
+        }
+        let Some(body) = netguard::read_body(&mut request) else {
+            respond(request, 413, r#"{"error":"body unreadable or too large"}"#, &[]);
+            continue;
         };
-        match handle_message(&mut mask, &msg) {
-            Some(reply) => respond(request, 200, &reply.to_string(), &cors),
-            None => respond(request, 202, "", &cors), // notification
+        let reply = match serde_json::from_str::<Value>(&body) {
+            Ok(msg) => dispatch(&mut mask, &msg),
+            Err(e) => Some(err(&Value::Null, -32700, &format!("parse error: {e}"))),
+        };
+        match reply {
+            Some(reply) => respond(request, 200, &reply.to_string(), &[]),
+            None => respond(request, 202, "", &[]), // notifications only
         }
     }
     Ok(())
+}
+
+/// Handles one JSON-RPC payload: a single message or a batch array. Returns
+/// `None` when nothing needs a reply (notifications only).
+fn dispatch(mask: &mut Mask, msg: &Value) -> Option<Value> {
+    match msg {
+        Value::Array(batch) if batch.is_empty() => {
+            Some(err(&Value::Null, -32600, "invalid request: empty batch"))
+        }
+        Value::Array(batch) => {
+            let replies: Vec<Value> = batch.iter().filter_map(|m| handle_message(mask, m)).collect();
+            if replies.is_empty() { None } else { Some(Value::Array(replies)) }
+        }
+        Value::Object(_) => handle_message(mask, msg),
+        _ => Some(err(&Value::Null, -32600, "invalid request")),
+    }
 }
 
 fn header(k: &str, v: &str) -> tiny_http::Header {
@@ -187,139 +214,45 @@ fn err(id: &Value, code: i64, message: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// Tool definitions — written FOR the model: when to use what, and how the
-// read → hash → edit loop works. These descriptions are the product.
+// Tool definitions
 // ---------------------------------------------------------------------------
 
 fn tool_definitions() -> Value {
+    // Descriptions are kept short because clients send them with every
+    // request. Arguments that name a node accept an exact id or a plain or
+    // qualified name (`login`, `AuthService.login`).
+    let sym = json!({ "type": "string", "description": "id or name, e.g. Class.method" });
     json!([
-        {
-            "name": "search",
-            "description": "Find symbols (functions, classes, methods) by name or keyword. \
-                Returns ids you use with every other tool. Start here when you don't have an exact id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Name or keyword, e.g. 'login' or 'AuthService'" },
-                    "limit": { "type": "integer", "description": "Max results (default 20)" }
-                },
-                "required": ["query"]
-            }
-        },
-        {
-            "name": "map",
-            "description": "Repo overview: every indexed file with its symbol count and top-level symbols. \
-                Use once at the start of a task to orient yourself instead of listing directories.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "context",
-            "description": "360° view of one symbol: signature, location, and every relationship — \
-                what it calls, what calls it, what it contains, inheritance and overrides. Every relationship \
-                listed is certain, not a guess — ambiguous ones are simply not in the graph. \
-                Use this BEFORE editing to understand a symbol's place. Cheaper than reading whole files.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "symbol": { "type": "string", "description": "Exact symbol id from search" } },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "read",
-            "description": "Read one symbol's source code plus its content_hash. \
-                The hash is your edit handle: replace_body and delete_symbol require it, proving you saw \
-                the current version. Read the symbol, not the file — it's 10-50x fewer tokens.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "symbol": { "type": "string" } },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "impact",
-            "description": "Blast radius: everything that may be affected if this symbol changes, with \
-                depth (hops away). Traverses calls AND override/dispatch relationships. Use before risky \
-                edits and after editing shared code.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string" },
-                    "depth": { "type": "integer", "description": "Max hops (default 3)" }
-                },
-                "required": ["symbol"]
-            }
-        },
-        {
-            "name": "replace_body",
-            "description": "Replace one symbol's entire source with new code. The ONLY way to edit existing code. \
-                Requires expected_hash from a fresh read — if the code changed since, the edit is rejected with \
-                the current body (re-read, merge, retry). Keep the same indentation style as the code you read. \
-                Returns the new hash plus the blast radius of your change. \
-                Do NOT rename the symbol this way — use rename, which rewrites callers too.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string" },
-                    "new_code": { "type": "string", "description": "Complete replacement, from the def/fn/class keyword through the last line" },
-                    "expected_hash": { "type": "string", "description": "content_hash from your latest read of this symbol" }
-                },
-                "required": ["symbol", "new_code", "expected_hash"]
-            }
-        },
-        {
-            "name": "add_symbol",
-            "description": "Insert a new top-level function/class into a file (created if missing). \
-                anchor: 'end' (default) or 'after:<symbol_id>'. Returns the new symbol's id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "file": { "type": "string", "description": "Repo-relative path, forward slashes" },
-                    "code": { "type": "string" },
-                    "anchor": { "type": "string", "description": "'end' or 'after:<symbol_id>'" }
-                },
-                "required": ["file", "code"]
-            }
-        },
-        {
-            "name": "delete_symbol",
-            "description": "Delete a symbol entirely. Requires expected_hash from a fresh read. \
-                The receipt lists everything that still referenced it — fix those or expect breakage.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string" },
-                    "expected_hash": { "type": "string" }
-                },
-                "required": ["symbol", "expected_hash"]
-            }
-        },
-        {
-            "name": "rename",
-            "description": "Rename a symbol EVERYWHERE: its definition, every call site that resolves to it \
-                with certainty, and import statements — across all files, atomically. A call site too \
-                ambiguous to resolve was never linked to this symbol in the first place, so it's left alone. \
-                Always prefer this over editing names via replace_body.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "symbol": { "type": "string" },
-                    "new_name": { "type": "string" }
-                },
-                "required": ["symbol", "new_name"]
-            }
-        },
-        {
-            "name": "undo",
-            "description": "Revert the files touched by the LAST mask edit (replace_body / add_symbol / \
-                delete_symbol / rename). One level deep. Use when a change was wrong.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "refresh",
-            "description": "Force re-sync of the index with the filesystem. Rarely needed — every tool \
-                auto-syncs — but useful after large external changes like a git pull.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }
+        { "name": "grep", "description": "Regex search inside code and text files. Each hit: owning node id, line, text — edit it directly.",
+          "inputSchema": { "type": "object", "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["pattern"] } },
+        { "name": "search", "description": "Find symbols by name or keyword. A single exact name match includes its source.",
+          "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["query"] } },
+        { "name": "map", "description": "Repo tree: dirs, files, top-level symbols. depth (default 1) dir levels below path.",
+          "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "depth": { "type": "integer" } } } },
+        { "name": "outline", "description": "One file (#heading imports, symbols, #loose top-level code, with lines) or dir.",
+          "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } },
+        { "name": "read", "description": "Source + hash of one or more nodes (symbol, file#heading, file#loose:..., non-code file).",
+          "inputSchema": { "type": "object", "properties": { "symbol": { "description": "id/name, or an array of them" } }, "required": ["symbol"] } },
+        { "name": "context", "description": "A symbol's calls, callers, members, imports, inheritance (+ source if short). Edges are certain.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym }, "required": ["symbol"] } },
+        { "name": "impact", "description": "Everything that transitively calls or dispatches to a symbol, with hops; says whether the answer is complete. within: path prefix.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "depth": { "type": "integer" }, "within": { "type": "string" } }, "required": ["symbol"] } },
+        { "name": "edit", "description": "Replace exact text `old` (occurs once) with `new`, located by `symbol` or by `file`; or edits:[{symbol|file,old,new}] to change several places/files atomically. Syntax-checked and written — no need to re-read or compile.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "file": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" }, "edits": { "type": "array" } } } },
+        { "name": "changes", "description": "Uncommitted (or since `base` ref) changes as changed symbols, flagged when a signature changed, plus every caller to re-check.",
+          "inputSchema": { "type": "object", "properties": { "base": { "type": "string" }, "depth": { "type": "integer" } } } },
+        { "name": "path", "description": "Shortest certain call chain from one symbol to another.",
+          "inputSchema": { "type": "object", "properties": { "from": sym, "to": sym }, "required": ["from", "to"] } },
+        { "name": "replace_body", "description": "Replace a node's whole source (as read returned it). expected_hash from read.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_code": { "type": "string" }, "expected_hash": { "type": "string" } }, "required": ["symbol", "new_code", "expected_hash"] } },
+        { "name": "add_symbol", "description": "Insert top-level code into a file. anchor: 'end' or 'after:<id>'.",
+          "inputSchema": { "type": "object", "properties": { "file": { "type": "string" }, "code": { "type": "string" }, "anchor": { "type": "string" } }, "required": ["file", "code"] } },
+        { "name": "delete_symbol", "description": "Delete a node (with its decorators/docs). expected_hash from read.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "expected_hash": { "type": "string" } }, "required": ["symbol", "expected_hash"] } },
+        { "name": "rename", "description": "Rename a symbol plus every call site and import, all files, atomically; verifies no old name remains — no need to search again.",
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_name": { "type": "string" } }, "required": ["symbol", "new_name"] } },
+        { "name": "undo", "description": "Revert the last edit.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "refresh", "description": "Re-sync with disk (automatic on every call).", "inputSchema": { "type": "object", "properties": {} } }
     ])
 }
 
@@ -327,8 +260,9 @@ fn tool_definitions() -> Value {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-/// Execute one mask tool by name. Public because the web dashboard's JSON-RPC
-/// endpoint dispatches through the same tool surface.
+/// Executes one mask tool by name and returns its result as pretty JSON.
+/// Used by the web dashboard; MCP `tools/call` goes through
+/// `text::call_tool_text` instead.
 pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
     let s = |k: &str| -> Result<String> {
         args.get(k)
@@ -344,23 +278,19 @@ pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
             Ok(serde_json::to_string_pretty(&hits)?)
         }
         "map" => {
-            mask.sync()?;
-            let mut files: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-            for n in mask.index.graph.nodes() {
-                // Top-level symbols only: their id has exactly one scope segment.
-                if !n.id.split('#').nth(1).unwrap_or("").contains('/') {
-                    files.entry(n.file.clone()).or_default().push(n.name.clone());
-                }
-            }
-            for v in files.values_mut() {
-                v.sort();
-                v.truncate(12);
-            }
+            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let tree = mask.map(args.get("path").and_then(Value::as_str), depth)?;
             Ok(serde_json::to_string_pretty(&json!({
-                "files": files,
-                "total_symbols": mask.index.graph.node_count(),
+                "tree": tree,
+                "total_nodes": mask.index.graph.node_count(),
                 "total_edges": mask.index.graph.edge_count(),
             }))?)
+        }
+        "outline" => Ok(serde_json::to_string_pretty(&mask.outline(&s("path")?)?)?),
+        "grep" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
+            let (hits, total) = mask.grep(&s("pattern")?, args.get("path").and_then(Value::as_str), limit)?;
+            Ok(serde_json::to_string_pretty(&json!({ "hits": hits, "total": total }))?)
         }
         "context" => Ok(serde_json::to_string_pretty(&mask.context(&s("symbol")?)?)?),
         "read" => Ok(serde_json::to_string_pretty(&mask.read(&s("symbol")?)?)?),
@@ -380,6 +310,15 @@ pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
                 .unwrap_or("end")
                 .to_string();
             let receipt = mask.add_symbol(&s("file")?, &s("code")?, &anchor)?;
+            Ok(serde_json::to_string_pretty(&receipt)?)
+        }
+        "edit" => {
+            let receipt = mask.edit(
+                &s("symbol")?,
+                &s("old")?,
+                &s("new")?,
+                args.get("expected_hash").and_then(Value::as_str),
+            )?;
             Ok(serde_json::to_string_pretty(&receipt)?)
         }
         "delete_symbol" => {

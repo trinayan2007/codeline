@@ -1,8 +1,7 @@
 ; Sharingan tags query — C
 ; See python.scm for capture conventions.
-; No imports: #include doesn't bind a named symbol the way JS/Python imports
-; do, and C has one global namespace per translation unit anyway — calls
-; resolve by plain name matching, which is already honest for this language.
+; No import patterns: #include does not bind a named symbol, and calls resolve
+; by plain name.
 
 ; --- definitions ---
 ; int add(int a, int b) { ... }
@@ -15,6 +14,27 @@
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (identifier) @name))) @def.function
+
+; double pointer return: int **make(...) { ... }
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (pointer_declarator
+      declarator: (function_declarator
+        declarator: (identifier) @name)))) @def.function
+
+; macros: function-like ones are called like functions
+(preproc_function_def
+  name: (identifier) @name) @def.function
+
+(preproc_def
+  name: (identifier) @name
+  value: (_)) @def.constant
+
+; file-scope variables: static int counter = 0;
+(translation_unit
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @def.constant)
 
 (struct_specifier
   name: (type_identifier) @name

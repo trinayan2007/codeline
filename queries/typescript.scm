@@ -8,11 +8,39 @@
 (class_declaration
   name: (type_identifier) @name) @def.class
 
-(method_definition
-  name: (property_identifier) @name) @def.method
+; methods of classes only — an object literal's methods belong to the
+; object (its const), not to the file as orphan methods
+(class_body
+  (method_definition
+    name: (property_identifier) @name) @def.method)
+
+; top-level constants: `const API_URL = "x"` / `export const LIMIT = 5`
+; (arrow/function values are also captured as functions below; extract keeps
+; the more specific kind when both match one declarator)
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier) @name) @def.constant))
+(program
+  (export_statement
+    (lexical_declaration
+      (variable_declarator
+        name: (identifier) @name) @def.constant)))
 
 (interface_declaration
   name: (type_identifier) @name) @def.interface
+
+(abstract_class_declaration
+  name: (type_identifier) @name) @def.class
+
+; abstract members have no body but are part of the class's shape
+(class_body
+  (abstract_method_signature
+    name: (property_identifier) @name) @def.method)
+
+; namespace NS { ... }
+(internal_module
+  name: (identifier) @name) @def.module
 
 (enum_declaration
   name: (identifier) @name) @def.enum
@@ -27,6 +55,11 @@
 (variable_declarator
   name: (identifier) @name
   value: (function_expression)) @def.function
+
+(abstract_class_declaration
+  name: (type_identifier) @name
+  (class_heritage
+    (extends_clause value: (identifier) @heritage.extends))) @def.class
 
 ; class Foo extends Bar
 (class_declaration
@@ -119,3 +152,20 @@
   function: (member_expression
     object: (_) @receiver
     property: (property_identifier) @name)) @ref.method
+
+; --- every declaration/assignment: derive a type from the value, or clear one ---
+(variable_declarator
+  name: (identifier) @bind.var
+  value: (_) @bind.value)
+
+(assignment_expression
+  left: (identifier) @bind.var
+  right: (_) @bind.value)
+
+; --- rebinding forms with no readable type: each hides any outer binding
+;     (a typed parameter's binding wins at the same site) ---
+(required_parameter pattern: (identifier) @bind.clear)
+(optional_parameter pattern: (identifier) @bind.clear)
+(arrow_function parameter: (identifier) @bind.clear)
+(for_in_statement left: (identifier) @bind.clear)
+(catch_clause parameter: (identifier) @bind.clear)

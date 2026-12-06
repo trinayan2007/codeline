@@ -1,14 +1,10 @@
 //! Lexical-semantic search: BM25 over identifier-aware tokens.
 //!
 //! The tokenizer splits `camelCase`, `PascalCase`, `snake_case`, and
-//! `kebab-case` into word units, so `getUserById` answers queries for "user"
-//! — the practical majority of what embedding search buys, with zero model,
-//! zero deps, fully offline. An embedding backend can slot in behind the same
-//! interface later.
+//! `kebab-case` into words, so `getUserById` matches the query "user".
 //!
-//! Scoring is standard Okapi BM25 (k1 = 1.2, b = 0.75). Symbol names count
-//! 3× (a hit in the name beats a hit in the body). Deterministic: ties break
-//! on symbol id.
+//! Scoring is Okapi BM25 (k1 = 1.2, b = 0.75). Name tokens count 3×.
+//! Ties break on symbol id.
 
 use std::collections::HashMap;
 
@@ -17,12 +13,12 @@ use crate::types::SymbolId;
 
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
-/// Only the first chunk of big bodies is indexed — heads carry the signal.
+/// Only the first `MAX_BODY_CHARS` characters of a body are indexed.
 const MAX_BODY_CHARS: usize = 4000;
 const NAME_WEIGHT: u32 = 3;
 
 pub struct SearchIndex {
-    /// Root digest of the tree this index was built from — rebuild trigger.
+    /// Root digest of the file set this index was built from.
     pub built_from: [u8; 32],
     docs: Vec<DocMeta>,
     postings: HashMap<String, Vec<(u32, u32)>>, // token → [(doc, tf)]
@@ -104,9 +100,10 @@ impl SearchIndex {
     }
 }
 
-/// Identifier-aware tokenizer: split on non-alphanumerics, then on case and
-/// letter/digit boundaries inside runs; lowercase; drop single chars.
-/// `getUserById` → [get, user, by, id]; `HTTP2Server` → [http, 2, server].
+/// Identifier-aware tokenizer: split on non-alphanumerics and on lowercase→
+/// uppercase boundaries; lowercase; drop single letters (tokens containing a
+/// digit are kept). `getUserById` → [get, user, by, id]; `HTTP2Server` →
+/// [http2server].
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -126,8 +123,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
             prev = None;
             continue;
         }
-        // Split on case boundaries only: `x2`/`http2` stay whole (that's how
-        // people search them), `getUser` splits.
+        // Letter/digit transitions do not split: `x2` and `http2` stay whole.
         let boundary = matches!(prev, Some(p) if p.is_lowercase() && c.is_uppercase());
         if boundary {
             flush(&mut cur, &mut out);

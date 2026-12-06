@@ -1,10 +1,9 @@
-//! Sharingan — a write-through code intelligence engine.
+//! Sharingan: a code intelligence engine.
 //!
-//! This crate is the **indexing core**: it turns a repository into a graph of
-//! stable, code-bearing symbol nodes. See `ARCHITECTURE.md` for the full design
-//! and the thesis (make the index the editing surface so it can't go stale).
+//! Indexes a repository into a graph of symbol nodes with stable ids, and
+//! serves it over MCP and a web UI. See `ARCHITECTURE.md` for the design.
 //!
-//! Public surface:
+//! Example:
 //! ```no_run
 //! use sharingan::Index;
 //! let index = Index::build(std::path::Path::new(".")).unwrap();
@@ -14,6 +13,7 @@
 //! }
 //! ```
 
+pub mod arity;
 pub mod extract;
 pub mod graph;
 pub mod hashing;
@@ -21,12 +21,15 @@ pub mod identity;
 pub mod lang;
 pub mod mask;
 pub mod mcp;
+pub mod netguard;
 pub mod parse;
 pub mod pipeline;
 pub mod resolve;
 pub mod search;
 pub mod store;
+pub mod text;
 pub mod types;
+pub mod usage;
 pub mod walk;
 pub mod web_server;
 
