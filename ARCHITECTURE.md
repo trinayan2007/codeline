@@ -1,130 +1,163 @@
-# Sharingan — indexing core architecture
+# Architecture
 
-The goal is not "another knowledge graph." Every Tier-1 tool (GitNexus, CodeGraph)
-already builds one. The thesis is different:
+## Modules
 
-> Read-only indexes go stale because they *watch* the filesystem and chase it.
-> Make the index the **editing surface** and it can't go stale — every change
-> updates the graph in the same transaction that changes the code.
+| File | Responsibility |
+|------|----------------|
+| `src/walk.rs` | Find files under the root, respecting ignore files. |
+| `src/hashing.rs` | blake3 digests per file; diff two digest sets. |
+| `src/lang.rs` | Map extensions to tree-sitter grammars and `queries/*.scm`. |
+| `src/parse.rs` | Run tree-sitter on one file. |
+| `src/extract.rs` | Turn a syntax tree into nodes, containment, call sites, imports, inheritance and type bindings. |
+| `src/identity.rs` | Build and parse node ids. |
+| `src/resolve.rs` | Turn call sites, imports and inheritance into edges. |
+| `src/graph.rs` | In-memory graph with adjacency, `impact` and `context` queries. |
+| `src/pipeline.rs` | `Index`: full build, incremental update, refresh from disk, snapshot save/load. |
+| `src/store.rs` | Snapshot format (`.sharingan/index.json`). |
+| `src/search.rs` | BM25 over identifier-split tokens. |
+| `src/mask.rs` | Read and edit operations used by every client: lookup, search, grep, outline, changes, path, guarded edits, rename, undo. |
+| `src/arity.rs` | Checks a Python call against a parameter list (would it raise `TypeError`). |
+| `src/text.rs` | Plain-text rendering of mask results for MCP clients. |
+| `src/mcp.rs` | MCP server over stdio and HTTP. |
+| `src/web_server.rs` | Dashboard HTTP server and JSON API. |
+| `src/netguard.rs` | Request checks shared by the HTTP servers (host/origin, bearer token, body size). |
+| `src/usage.rs` | Per-call usage log, `stats`, and `init`. |
+| `src/main.rs` | Command-line interface. |
 
-This crate builds the read/index half of that. The write half (edits flowing
-*through* the graph back into files) is a later layer, but the design here is
-shaped so that layer drops in without rework.
-
-## What we took from each existing tool
-
-| Idea | Taken from | Why |
-|------|-----------|-----|
-| Tree-sitter AST parsing, query-driven extraction (`.scm` files) | aider repo-map, GitNexus, everyone | Fastest multi-language parse; declarative, easy to add languages |
-| Gitignore-aware parallel file walking | ripgrep (`ignore` crate) | The walk is never the bottleneck |
-| Per-file content hashing for incremental diff | Cursor (Merkle tree) | Only re-parse what changed; the reason Cursor *feels* good |
-| Blast-radius / impact as a single answer | GitNexus `impact` | Agents shouldn't chain 10 graph queries for one question |
-| Refuse-rather-than-guess resolution | GitNexus (the hard way — they shipped a confidence score on ambiguous guesses, then had to retrofit refusal after finding it misled agents) | An edge means certain. Ambiguous name, several candidates, nothing to break the tie → no edge, not a number dressing up a guess |
-| **Stable symbol identity across edits** | *nobody ships this* | The keystone. Without it, an edit looks like delete+add and every edge breaks |
-
-## Pipeline (the "main algorithm")
-
-```
-                 root dir
-                    │
-   ┌────────────────▼────────────────┐
-   │ 1. WALK      (walk.rs)          │  ignore::WalkBuilder, gitignore-aware,
-   │              discover files      │  extension → language filter, size cap
-   └────────────────┬────────────────┘
-                    │  paths
-   ┌────────────────▼────────────────┐
-   │ 2. HASH      (hashing.rs)        │  blake3 per file → change detection,
-   │              content digests     │  skip unchanged files on re-index
-   └────────────────┬────────────────┘
-                    │  (path, source, hash)     ── rayon: files parsed in parallel ──
-   ┌────────────────▼────────────────┐
-   │ 3. PARSE     (parse.rs)          │  tree-sitter → concrete syntax tree
-   └────────────────┬────────────────┘
-                    │  tree
-   ┌────────────────▼────────────────┐
-   │ 4. EXTRACT   (extract.rs)        │  run tags query → definitions + call sites,
-   │              symbols + refs      │  nest by span containment → scope stack,
-   │                                  │  emit code-bearing Nodes + CONTAINS edges
-   └────────────────┬────────────────┘
-                    │  Node needs an id ───────► 5. IDENTITY (identity.rs)
-                    │                              file#kind:name/kind:name...
-                    │                              stable across body edits & byte shifts
-   ┌────────────────▼────────────────┐
-   │ 6. RESOLVE   (resolve.rs)        │  import-aware: module path → target file;
-   │              CALLS edges         │  external or ambiguous → NO edge, ever;
-   │                                  │  deterministic — same repo, same graph
-   └────────────────┬────────────────┘
-                    │  nodes + edges
-   ┌────────────────▼────────────────┐
-   │ 7. GRAPH     (graph.rs)          │  in-memory property graph + in/out adjacency,
-   │              store + queries     │  impact() reverse-BFS, context() 360° view
-   └─────────────────────────────────┘
-```
-
-`pipeline.rs` wires these together into `Index::build(root)` (full) and
-`Index::update(changed_paths)` (incremental — re-extract only changed files,
-drop their old nodes, re-resolve).
-
-## The keystone: stable node identity (`identity.rs`)
-
-A symbol's id is **not** its byte range and **not** a hash of its body. It is its
-*structural path*:
+## Build pipeline
 
 ```
-src/auth/service.ts#class:AuthService/method:login
+walk ─► hash ─► parse ─► extract ─► build skeleton ─► resolve ─► graph
+          (parallel per file)          (dirs, files)   (heritage, overrides,
+                                                         calls, imports)
 ```
 
-Consequences, all of which are the point:
+`Index::build` runs every stage. `Index::update(changed, deleted)` re-extracts
+only the given files and re-resolves the calls that can be affected (below).
+`Index::refresh` finds changed files by comparing mtime and size first and
+hashing only files whose stat changed.
 
-- Edit the body of `login` → **same id**. Its incoming CALLS edges survive.
-- Insert code above it so every byte range shifts → **same id**.
-- Rename `login` → id changes — but a rename is a *rename operation*, not a
-  delete+add, so the write layer remaps it deliberately (v-next).
+## Nodes
 
-We separately store `span` (mutable location) and `content_hash` (blake3 of the
-body, for "did this actually change") so identity and location are decoupled.
+Every node has an id, kind, name, file, span, signature and content hash.
 
-## Resolution: how we beat name-matching without an LSP
+- **Ids** are structural paths: `src/auth.py#class:Auth/method:login`. Editing
+  a body or moving code within a file does not change the id. Renaming does.
+  Same-named siblings are disambiguated with `$1`, `$2`, … in document order.
+  Kind tags (`fn`, `class`, `method`, …) are part of the id format.
+- **Skeleton**: one `Dir` node per directory (`src/`) and one `File` node per
+  file (`src/auth.py`), linked by CONTAINS edges. Parsed files are containers;
+  other text files carry their text; binary and files over 512 KB carry none.
+- **Regions**: the part of a parsed file outside every top-level symbol is
+  split into one `#heading` (the leading imports, package line, includes,
+  module docstring and comments) and one `#loose:after:<previous>` node per
+  remaining stretch of top-level code. Whitespace belongs to no node; every
+  other byte belongs to exactly one top-level node (tested).
+- **Attachments**: decorators, doc comments directly above a definition,
+  `export`, and `#[...]` attributes are part of the symbol's span.
+  `decl_byte` marks where the declaration itself starts.
+- **Return types**: functions store their declared return type reduced to one
+  name (`Optional[User]` → `User`, `Result<Graph, E>` → `Graph`).
 
-Every "partial support" language in the existing tools resolves calls by bare
-name — which silently fabricates edges (`join()` linking to some random local
-`join`). Ours is **import-aware, and every edge is a certainty, not a guess**:
+## Resolution
 
-1. If the calling file imported the name with a module path, map that path onto
-   actual repo files (`auth.service` → `auth/service.py`, `../lib/util` resolved
-   against the importer, `crate::graph` → `src/graph.rs`) and link there.
-2. If the module resolves to nothing in the repo (stdlib, npm package, external
-   crate) — or to *more than one* file with nothing to pick between them —
-   emit **no edge at all**. A missing edge is recoverable; a false edge
-   destroys agent trust, and a number attached to a guess doesn't make it less
-   of a guess.
-3. Otherwise: resolve if the name is unique repo-wide, or unique within the
-   calling file. More than one candidate in either pool, with nothing else to
-   break the tie, refuses rather than picking one. Fully deterministic — the
-   same repo always produces the byte-identical graph.
+A call becomes an edge only when the target is determined; otherwise no edge
+is created.
 
-There is deliberately no confidence score anywhere in the graph. An agent
-reading the graph either finds an edge and follows it, or doesn't — a number
-on a guess never changed which tokens it read, only what the graph claimed to
-know. So every edge claims certainty, and the ones that aren't certain simply
-don't exist.
+Bare calls `f()` (never resolved to a method):
+1. The name was imported from a module path that maps to one repo file (re-export
+   chains through `index.ts`, `__init__.py` and `pub use` are followed up to 3 hops).
+   Python absolute imports are anchored at the repo root or a source root (a
+   directory holding top-level packages, or `src/`, `lib/`, `Lib/`), so `import json`
+   never lands on a repo file `app/json.py`. Rust `crate::`, `self::` and `super::`
+   are anchored at the crate root and the importing module.
+2. The import leads outside the repo, but exactly one definition in the same file shadows it.
+3. The name is defined once in the repo, in a scope the calling file can see. A
+   function nested inside another function is visible only inside its parent.
+4. Several definitions repo-wide, exactly one in the same file.
 
-## Incremental updates are targeted, not global
+Method calls `x.m()`:
+1. `self` / `this` / `cls`: the enclosing class, then its bases in method
+   resolution order (C3 for Python). `super().m()` starts after the class.
+2. The receiver is an imported module (`import a.b`, a Go package, or a submodule
+   imported with `from pkg import mod`): the member inside it. An imported class
+   used as a receiver is looked up through that class.
+3. The receiver is a type name: a static/class method.
+4. The receiver has a known type. The binding used is the nearest one before the
+   call in the same function (or an enclosing one) or at module level. Types come
+   from annotations, constructors, declared return types of called functions, ORM
+   lookups (`Model.query….first()`, `db.session.get(Model, …)`), and field chains
+   (`self.index.graph` follows each class's field types). `self.x` bindings count
+   only inside their own class and its bases. Parameters, loop/with/except targets
+   and tuple targets shadow outer bindings. A binding inside a branch counts only
+   if every candidate binding agrees on the type.
 
-A change to file F re-resolves only: F's own calls, plus calls anywhere whose
-callee name is defined in F (old or new version). Nothing else can change, so
-nothing else is touched. Update cost scales with the change neighborhood, not
-the repo — the property a live multi-editor codebase needs and the
-re-index-everything tools lack.
+Methods are matched to their class by node id, not by class name.
 
-## Deliberately deferred (not in this crate yet)
+Name resolution never crosses language boundaries, except within the
+JavaScript family (JS, TS, TSX, HTML event handlers).
 
-- On-disk store (this is in-memory). Slot: behind the `Graph` API.
-- LSP-augmented resolution for Rust/C++/Go type inference. Slot: `resolve.rs`.
-- Aliased imports (`import x as y`) and method receiver-type inference.
-- The write path (`apply_edit`) and MCP server. Slot: on top of `Graph`.
+Other edges: EXTENDS / IMPLEMENTS from inheritance facts, OVERRIDES between a
+method and the base-class method it shadows, IMPORTS from the node holding an
+import statement to the imported symbol (or file, or package directory), and
+IMPORTS from an HTML page to the CSS rules its `class`/`id` attributes use.
 
-## Language support in this cut
+## Checks on signature changes
 
-Python, JavaScript, TypeScript, Rust — the "strong support" core. Adding a
-language is one `queries/<lang>.scm` file plus one line in `lang.rs`.
+`changes`, and the receipt of any edit that changes a declaration, check every
+resolved call site against the new parameter list (Python): each site is
+reported as breaking (with the reason: a required argument not passed, an
+unknown keyword, too many positional arguments) or still matching. Sites the
+checker cannot read with certainty (`*args` unpacking, lambdas, decorators that
+may change the signature) get no verdict. `changes` also lists:
+- same-named calls the graph could not resolve, each with the verdict it would
+  get if it reached the changed code;
+- places where the changed function is used as a value (`staticmethod(mod.f)`,
+  passed as an argument), whose eventual calls are not checked;
+- methods that override the changed one.
+
+A call through an imported module carries a note naming the import line that
+binds the receiver.
+
+`sharingan audit` reports, per language, how many call sites were linked and
+classifies the rest (library/builtin, ambiguous name, unknown receiver).
+
+## Incremental updates
+
+For a set of touched files, the calls re-resolved are those in:
+- the touched files;
+- files that call any name defined in a touched file before or after the change;
+- files containing a class whose inheritance chain passes through a touched file;
+- files whose imports name an affected symbol or whose module paths match a touched file;
+- files whose receivers use a field a touched file binds, or whose bindings come
+  from a function whose declared return type is affected;
+- every file with Python imports, when the set of Python source roots changes.
+
+Inheritance and override edges are recomputed for the whole graph. The
+skeleton is rebuilt from the file list. Tests compare the result of an
+incremental update with a full rebuild.
+
+## Edits
+
+All edits go through `Mask`:
+1. Re-sync with disk.
+2. Check the caller's content hash (or, for `edit`, that the exact text still
+   occurs once).
+3. Splice the new bytes and parse the result; reject the edit if it no longer
+   parses.
+4. Write atomically (temp file + rename), update the index, save the snapshot.
+5. Return the new hash and the callers that may be affected.
+
+`rename` collects the definition, every resolved call site and matching import
+lines, validates every file, then writes them together. `undo` restores the
+files touched by the last edit.
+
+## Adding a language
+
+1. Add the grammar crate to `Cargo.toml` (same tree-sitter core version).
+2. Write `queries/<lang>.scm` using the capture names documented in
+   `queries/python.scm` (`@def.<kind>`, `@name`, `@ref.call`, `@ref.method`,
+   `@ref.import`, `@bind.*`, `@heritage.*`).
+3. Register it in `src/lang.rs`.
+4. If the language has a package/import file, add its heading node kinds to
+   `is_heading_unit` in `src/extract.rs`.
