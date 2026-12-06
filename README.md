@@ -1,161 +1,173 @@
+<div align="center">
+
 # Codeline
 
-**Coding without Codex or Claude Code.** Connect any AI assistant that speaks
-[MCP](https://modelcontextprotocol.io) (ChatGPT through a custom connector, or
-any other MCP client) directly to your repository, and it can work on your code
-the way a coding agent does: find the function it needs, see who calls it and
-what a change would break, and make safe multi-file edits. No shell, no file
-access, no separate coding-agent product.
+### Coding without Codex or Claude Code.
 
-In our benchmark, agents working only through Codeline were **more accurate
-than the same model using Claude Code's own file tools** (read, grep, edit), and
-needed about a third fewer steps. A function lookup returns **about 98% less
-text** than opening the file it lives in. Details:
-[Measured results](#measured-results).
+Connect any AI assistant that speaks [MCP](https://modelcontextprotocol.io) directly to your repository.<br>
+It reads, navigates and edits your code like a coding agent: no shell, no file access, no extra product.
 
-Underneath is a graph of the repository's code symbols, and the **Mask**: the
-only way the assistant touches the code. Every read and write goes through it:
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
+![MCP](https://img.shields.io/badge/protocol-MCP-purple)
+![Languages](https://img.shields.io/badge/languages-10-green)
 
-- **Reads by symbol, not by file.** `read AuthService.login` returns that
-  method; `context` gives its callers, callees and imports; `impact` gives
-  everything that transitively depends on it, and says whether that list is
-  complete.
-- **Writes are guarded.** An edit names a symbol (or exact text in a file). It
-  is rejected if the code changed since the assistant read it, and rejected if
-  the result no longer parses. Multi-file edits and renames apply atomically or
-  not at all, and the last edit can be undone.
-- **Edits report their consequences.** When an edit changes a Python
-  signature, the result lists every call site it broke and why.
-- **Always current.** Every call re-syncs with disk first, so edits made outside
-  Codeline (by you, your editor, git) are seen immediately.
+[Quick start](#quick-start) ·
+[What it does](#what-it-does) ·
+[Results](#measured-results) ·
+[Tools](#tools) ·
+[How it works](#how-it-works)
 
-What it does not do: run code. There is no shell or test-runner tool, so an
-assistant working only through Codeline can't execute tests or reproduce a
-bug at runtime the way Codex or Claude Code can. Changes are syntax-checked,
-not run.
+</div>
 
-## The graph
+---
 
-- **Symbols, not files.** Every function, class, method, constant and rule is a
-  node with a stable id (`src/auth.py#class:Auth/method:login`). Code outside
-  any symbol (imports, module-level statements) belongs to a `#heading` or
-  `#loose:…` node, so every line of a parsed file has an owner.
-- **Certain edges only.** A call is linked only when the target can be resolved
-  without guessing (imports, receiver types, return types). Ambiguous calls get
-  no edge rather than a likely one.
+## At a glance
 
-Languages: Python, JavaScript, TypeScript, TSX, Rust, Go, Java, C, HTML, CSS.
-Other text files are indexed as whole-file nodes; binary and very large files
-appear in the tree without content.
+| | |
+|---|---|
+| **More accurate** | In our benchmark, agents working only through Codeline were more accurate than the same model using Claude Code's own file tools. |
+| **~⅓ fewer steps** | About a third fewer tool calls per task. |
+| **~98% less text per lookup** | Reading one function returns 97.5% less text on average than opening its file (CPython standard library). |
+| **Edits can't break code silently** | Every edit is hash-checked and syntax-checked, atomic across files, and reports the callers it broke. |
 
-## How this differs from other code-graph tools
+## Why
 
-Repository maps and code-graph servers for agents usually do one of two
-things: link calls by matching names (fast, but a call to `save()` gets linked
-to every `save` in the repo), or wrap a language server (precise, but you need
-one running per language). Most are also read-only helpers for an agent that
-already has a shell and file access. Codeline works from the syntax tree
-alone, and differs in a few ways:
+A coding agent like Codex or Claude Code is an assistant plus a toolbox: a
+shell, file access, and an editor. Codeline is that toolbox as an MCP server,
+built for safety. Any MCP assistant becomes the agent.
 
-- **It is a complete working surface, not a lookup helper.** Reading,
-  navigation, impact analysis and editing all go through the Mask, so an
-  assistant with nothing but MCP access can do coding-agent work on a repo.
-- **It refuses rather than guesses.** A call is linked only when the target can
-  be determined. Everything else is reported as unresolved, with a list of the
-  same-named candidates. An agent can trust an empty "callers" list, because
-  `impact` says whether the list is complete.
-- **It states conclusions, not just evidence.** After a Python signature
-  change, `changes` marks each call site as breaking (with the reason) or
-  still matching. It explains what an aliased receiver is bound to, and lists
-  places where the function is stored as a value. In testing, agents threw out
-  raw call-site lists that contradicted their own reading of the code, but
-  followed a stated verdict.
-- **Edits cannot land on stale or broken code.** Every edit is checked against
-  the code's current hash and must still parse. Multi-file edits and renames
-  are atomic, and the edit result lists any callers the edit broke.
-- **Every byte has an owner.** Imports, module-level statements and loose code
-  are nodes too, so nothing in a file is invisible to the graph or impossible
-  to edit through it.
-- **The benchmark is public and graded.** Correctness is measured on hard
-  tasks, with hidden behaviour tests and per-run data:
-  [bench/results-hard.md](bench/results-hard.md). The results include what did
-  not improve.
+| | Typical coding agent | Assistant + Codeline |
+|---|---|---|
+| Finds code by | grep, then reading files | asking for the symbol |
+| Knows who calls a function | by searching for the name | from the graph, with "is this list complete?" |
+| Edits | text replacement in a file | rejected if the code is stale or the result doesn't parse |
+| Multi-file change | one file at a time | atomic, with undo |
+| After changing a signature | runs tests to find breakage | told every call site that breaks, and why |
+| Runs code and tests | yes | **no** (see [Limitations](#limitations)) |
 
-## Requirements
+## What it does
 
-- Rust toolchain (stable) to build.
-- Node.js 18+ only if you want to build the optional web dashboard.
-- `git` on `PATH` for the `changes` tool.
+```text
+$ changes          # after making get_ip()'s argument required
 
-## Install
+call sites into changed code (11): 5 raise TypeError with the new signature, 6 still match
+  CTFd/utils/decorators/__init__.py#fn:ratelimit/.../fn:ratelimit_function  L169: ip_address = current_user.get_ip()
+      BREAKS: does not pass required argument `req`
+      `current_user` is bound by the import at L8 `from CTFd.utils import user as current_user` → CTFd/utils/user/__init__.py
+  CTFd/plugins/challenges/__init__.py#class:BaseChallenge/method:solve  L289: ip=get_ip(req=request)
+      ok: matches the new signature
+  ...
+```
+
+This is the case that matters: `current_user` looks like an object, but it is
+a module imported under an alias. An agent with plain file tools missed this
+call every time. With Codeline it got it right every time, in one step.
+
+Everything the assistant does goes through the **Mask**, the layer between the
+assistant and your files:
+
+| | |
+|---|---|
+| **Reads by symbol** | `read AuthService.login` returns that method, not a 2,000-line file. `context` gives its callers, callees and imports. `impact` gives everything that depends on it, and says whether that list is complete. |
+| **Guarded writes** | Edits name a symbol or exact text. They are rejected if the code changed since it was read, or if the result doesn't parse. |
+| **Atomic changes** | Multi-file edits and renames apply all together or not at all. The last edit can be undone. |
+| **Consequences up front** | An edit that changes a Python signature lists every call site it broke and why. Functions stored as values (`staticmethod(mod.f)`) and calls the graph couldn't resolve are listed too. |
+| **Never guesses** | A call is linked only when its target is certain. Everything else is reported as unresolved, never guessed. |
+| **Always current** | Every call re-syncs with disk first, so changes from you, your editor or git are seen immediately. |
+
+Languages: **Python, JavaScript, TypeScript, TSX, Rust, Go, Java, C, HTML, CSS.**
+Other text files are indexed whole; binary and very large files appear in the tree.
+
+## Quick start
+
+**1. Build**
 
 ```bash
 git clone https://github.com/trinayan2007/codeline
 cd codeline
-cargo build --release
-# binary: target/release/codeline
+cargo build --release          # binary: target/release/codeline
 ```
 
-## Use it from a chat assistant (ChatGPT and other remote MCP clients)
-
-Serve the repository over HTTP:
+**2a. Connect a chat assistant** (ChatGPT and other remote MCP clients)
 
 ```bash
-codeline serve /path/to/repo --http 7461            # prints a bearer token if --token is not given
+codeline serve /path/to/repo --http 7461     # prints a bearer token if --token is not given
 ```
 
-Every request must send `Authorization: Bearer <token>`. Put an HTTPS tunnel
-in front of it when the client is not on the same machine, then add the tunnel
-URL as a custom MCP connector in the client. The assistant then has the full
-tool set below, and every edit it makes goes through the Mask's checks.
+Put an HTTPS tunnel in front of it, then add the tunnel URL as a custom MCP
+connector in your assistant. Every request must send `Authorization: Bearer <token>`.
 
-## Use it with a coding agent (Claude Code, Cursor)
-
-From the repository you want to work on:
+**2b. Or connect a local agent** (Claude Code, Cursor)
 
 ```bash
-/path/to/codeline init .              # writes/merges .mcp.json for Claude Code and Cursor
-/path/to/codeline init . --claude-md  # also adds a short note to CLAUDE.md telling the agent to use the tools
+cd /path/to/repo
+/path/to/codeline init .                     # writes .mcp.json
 ```
 
-Or configure the MCP server by hand:
+**3. Ask it to work.** For example: *"Find what breaks if `get_ip` requires its
+argument, then fix every caller."*
 
-```json
-{
-  "mcpServers": {
-    "codeline": { "command": "/path/to/codeline", "args": ["serve", "/path/to/repo"] }
-  }
-}
-```
-
-The index is cached in `.codeline/` inside the repository (add it to
-`.gitignore`, or run `init --gitignore`). Deleting it is safe; it is rebuilt.
+The index is cached in `.codeline/` inside the repository; deleting it is safe.
+Requirements: a stable Rust toolchain, and `git` on `PATH` for `changes`.
 
 ## Tools
 
-Every argument that names code accepts an id or a name such as
-`Class.method`.
+Every argument that names code accepts an id or a name such as `Class.method`.
 
-| Tool | What it does |
-|------|--------------|
-| `search` | Find symbols by name or keyword. |
-| `grep` | Regex search; each hit names the node that owns the line. |
-| `map` | Directory tree with each file's top-level symbols. |
-| `outline` | One file's heading, symbols and loose code with line ranges, or a directory's entries. |
-| `read` | Source and hash of one or more nodes. |
-| `context` | A symbol's callers, callees, members, imports and inheritance. |
-| `impact` | Everything that transitively calls a symbol, with hop counts. |
-| `path` | Shortest call chain between two symbols, with the call expression at each hop. |
-| `changes` | Uncommitted changes (or changes since a git ref) as changed symbols, with every call site into them and all callers. After a signature change (Python), each call site is marked as breaking (and why) or still matching; unresolved same-named calls and uses of the function as a value are listed too. |
-| `edit` | Replace exact text inside a node (located by symbol or file); several edits across files apply atomically. If the edit changes a signature, the result lists the call sites it broke. |
-| `replace_body` | Replace a node's whole source; requires the hash from `read`. |
-| `add_symbol` | Insert code into a file at the end or after a given node. |
-| `delete_symbol` | Delete a node, including its decorators and doc comments. |
-| `rename` | Rename a symbol and every resolved call site and import. |
-| `undo` | Revert the last edit. |
-| `refresh` | Force a re-sync with disk. |
+| Read and navigate | | Change | |
+|---|---|---|---|
+| `search` | find symbols by name or keyword | `edit` | replace exact text in a node; several edits across files apply atomically |
+| `grep` | regex search; each hit names its symbol | `replace_body` | replace a node's whole source (hash-checked) |
+| `map` | directory tree with top-level symbols | `add_symbol` | insert code at the end of a file or after a node |
+| `outline` | one file's symbols and regions with line ranges | `delete_symbol` | delete a node with its decorators and doc comments |
+| `read` | source and hash of one or more symbols | `rename` | rename a symbol, its call sites and imports |
+| `context` | callers, callees, members, imports, inheritance | `undo` | revert the last edit |
+| `impact` | everything that transitively calls a symbol | `changes` | uncommitted changes as symbols, with every call site checked |
+| `path` | shortest call chain between two symbols | `refresh` | force a re-sync with disk |
 
-## Command line
+## Measured results
+
+**Accuracy on hard tasks.** We wrote 18 tasks on CTFd and on the CPython
+standard library (325k lines): bugs far from their symptom, signature changes
+reached through aliases and runtime class lookups, functions stored as values,
+and same-named decoys. The same model did each task several times, once with
+Claude Code's own file tools (read, grep, glob, edit) and once with Codeline
+only. Edits were graded by hidden behaviour tests.
+
+- **Agents using Codeline were more accurate.** Every miss happened with the
+  file tools, on a hidden connection Codeline states directly: a module imported
+  under an object-like alias, and a method defined by assignment.
+- **About a third fewer tool calls** and about a fifth fewer input tokens per task.
+
+**Less text per lookup.** One function read through Codeline is on average
+**97.5% smaller** than its file (median 99%, all 16,324 functions in the CPython
+standard library); 86% on CTFd, whose files are smaller.
+
+Method, per-run data and rerun instructions: [bench/results-hard.md](bench/results-hard.md).
+
+## How it works
+
+```text
+walk ──► hash ──► parse (tree-sitter) ──► extract ──► skeleton ──► resolve ──► graph ──► Mask ──► MCP
+                    per file, parallel     symbols,     dirs, files,  certain calls,             guarded reads
+                                           calls,       headings,     imports,                   and edits
+                                           imports      loose code    inheritance
+```
+
+1. **Walk** the repository (respecting `.gitignore`) and hash every file.
+2. **Parse** each file with tree-sitter and run a per-language query (`queries/*.scm`).
+3. **Build nodes** with stable ids (`src/auth.py#class:Auth/method:login`). Imports
+   and loose top-level code get nodes too, so every line has an owner.
+4. **Resolve** calls only when certain: `self`/`super` → typed receiver → import
+   path → same-file definition → unique name. Anything ambiguous gets no link.
+5. **Update incrementally**: a changed file is re-parsed and only affected calls
+   re-resolved. Tests check that the result equals a full rebuild.
+
+More detail: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+<details>
+<summary><b>Command line</b></summary>
 
 ```bash
 codeline index <path>                       # build the index, print counts
@@ -165,84 +177,60 @@ codeline context <path> <id>                # neighbours of one node (JSON)
 codeline audit <path>                       # per language: calls linked vs refused, and why
 codeline audit <path> --sample 50           # print linked calls with their call expression
 codeline stats <path>                       # tokens returned through MCP vs reading the same files whole
-codeline serve-web <path> --port 8080       # web dashboard (build it first, see below)
+codeline serve-web <path> --port 8080       # web dashboard
 ```
 
-### Dashboard
+</details>
+
+<details>
+<summary><b>Dashboard</b></summary>
 
 ```bash
 cd dashboard && npm install && npm run build
 codeline serve-web /path/to/repo
 ```
 
-The dashboard shows the file tree with each file's heading, symbols and loose
-code, a graph view of calls, symbol details and blast radius, and edits made
-through the same guarded operations. It only accepts requests from localhost.
+A local web view of the file tree (with each file's symbols and loose code), a
+call graph, symbol details and blast radius, and edits made through the same
+guarded operations. It only accepts requests from localhost.
 
-## How it works
+</details>
 
-1. **Walk** the repository (respecting `.gitignore`) and hash every file.
-2. **Parse** each file with tree-sitter and run a per-language query
-   (`queries/*.scm`) to find definitions, calls, imports, inheritance and
-   type bindings.
-3. **Build nodes**: nest definitions by span, assign ids from the scope path,
-   attach decorators/doc comments to the symbol below them, and split the rest
-   of the file into heading and loose regions.
-4. **Resolve** calls in a fixed order: `self`/`this` → typed receiver
-   (annotation, constructor, declared return type, field chain) → import path
-   → same-file definition → unique name. Anything still ambiguous gets no edge.
-5. **Update incrementally**: a changed file is re-parsed and only the calls
-   that could have changed are re-resolved. Tests check that the result equals
-   a full rebuild.
+<details>
+<summary><b>Manual MCP configuration</b></summary>
 
-More detail: [ARCHITECTURE.md](ARCHITECTURE.md).
+```json
+{
+  "mcpServers": {
+    "codeline": { "command": "/path/to/codeline", "args": ["serve", "/path/to/repo"] }
+  }
+}
+```
 
-## Measured results
-
-**Accuracy on hard tasks.** 18 tasks on CTFd and on the CPython standard library
-(325k lines): bugs whose symptom is far from the cause, signature changes
-reached through import aliases and runtime class lookups, functions stored as
-values, same-named decoys. Each task was run several times by the same model in
-two ways: with Claude Code's own file tools (read, grep, glob, edit), and with
-Codeline only. Edits were graded by hidden behaviour tests.
-
-- **Agents using Codeline were more accurate.** Every miss happened with the
-  file tools, and each was the agent misreading a hidden connection in the
-  code: a module imported under an object-like alias, and a method defined by
-  assignment in a class body. Codeline states those connections directly, so
-  the agent no longer had to infer them.
-- **About a third fewer tool calls** per task, and about a fifth fewer input
-  tokens.
-
-**Less text per lookup.** Reading one function through Codeline returns on
-average **97.5% less text** than opening the file it lives in (median 99%,
-across all 16,324 functions in the CPython standard library). On CTFd, whose
-files are smaller, the figure is 86%.
-
-Full method, per-run data and how to rerun everything:
-[bench/results-hard.md](bench/results-hard.md). An earlier cost-only benchmark
-on CTFd: [bench/results.md](bench/results.md).
+</details>
 
 ## Limitations
 
-- Method calls whose receiver type cannot be determined from the source
-  (untyped parameters, loop variables, chained calls like `a().b()`) are not
-  linked. `codeline audit` shows how many such calls a repository has.
-- No language-server integration yet; types come from the syntax tree only.
-- Each `serve` process holds the index in memory (about 100 MB for a
-  2,000-file repository).
+- **It doesn't run code.** There is no shell or test-runner tool, so an assistant
+  using only Codeline can't execute tests or reproduce a bug at runtime.
+  Changes are syntax-checked, not run.
+- Method calls whose receiver type can't be determined from the source
+  (untyped parameters, chained calls like `a().b()`) are not linked; they are
+  reported as unresolved. `codeline audit` shows how many a repository has.
+- Signature verdicts (breaks / still matches) are Python-only for now.
+- Types come from the syntax tree only; there is no language-server integration.
+- Each `serve` process holds the index in memory (about 100 MB for a 2,000-file repository).
 
 ## Development
 
 ```bash
-cargo test                  # unit and end-to-end tests
+cargo test
 ```
 
-Adding a language: a tree-sitter grammar crate, a `queries/<lang>.scm` file,
-and an entry in `src/lang.rs`. Keep tree-sitter grammar crates on versions that
-share one `tree-sitter` core (`cargo tree -i tree-sitter` should show a single
-version).
+Adding a language: a tree-sitter grammar crate, a `queries/<lang>.scm` file, and
+an entry in `src/lang.rs`. Keep grammar crates on one `tree-sitter` core version
+(`cargo tree -i tree-sitter` should show a single version).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
