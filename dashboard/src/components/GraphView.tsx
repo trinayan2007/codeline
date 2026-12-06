@@ -30,7 +30,7 @@ export const GraphView: React.FC<GraphViewProps> = ({ nodes, edges, activeSymbol
   useEffect(() => {
     if (!containerRef.current) return;
 
-    // J.A.R.V.I.S. Hologram palette (highly transparent glowing nodes)
+    // Node colors by kind; the active node is highlighted.
     const getColor = (kind: string, isActive: boolean) => {
       if (isActive) {
         return {
@@ -115,9 +115,6 @@ export const GraphView: React.FC<GraphViewProps> = ({ nodes, edges, activeSymbol
       const isInherit = e.kind.toLowerCase() === 'extends' || e.kind.toLowerCase() === 'implements';
       const isOverride = e.kind.toLowerCase() === 'overrides';
 
-      // Every edge here is certain — resolve.rs refuses anything ambiguous
-      // rather than emitting a low-confidence guess — so there's no
-      // reliability spectrum left to encode in color/width/label.
       let color = 'rgba(255, 255, 255, 0.08)';
       let dashes = false;
       if (isInherit) color = 'rgba(234, 179, 8, 0.3)'; // faint gold
@@ -197,7 +194,7 @@ export const GraphView: React.FC<GraphViewProps> = ({ nodes, edges, activeSymbol
           }
         });
       } catch (err) {
-        // Node might not be in the current graph view slice (which is fine)
+        // The node may not be in the current graph view.
       }
     }
   }, [activeSymbol]);

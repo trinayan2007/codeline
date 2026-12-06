@@ -31,7 +31,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({ context, onSelectSym
     );
   }
 
-  // Helper to group related relations
+  // Group related nodes by relation type.
   const groupedRelations = context.related.reduce((acc, rel) => {
     if (!acc[rel.relation]) {
       acc[rel.relation] = [];

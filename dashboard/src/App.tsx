@@ -17,6 +17,15 @@ interface RichSymbol {
   line?: number;
 }
 
+interface SkeletonNode {
+  id: string;
+  name: string;
+  kind: string;
+  lang: string;
+  signature: string;
+  parent?: string | null;
+}
+
 interface RichEdge {
   from: string;
   to: string;
@@ -79,8 +88,9 @@ export const App: React.FC = () => {
   // Connection states
   const [isConnected, setIsConnected] = useState(false);
   
-  // API Core data
+  // Index data from the server
   const [files, setFiles] = useState<Record<string, RichSymbol[]>>({});
+  const [skeleton, setSkeleton] = useState<SkeletonNode[]>([]);
   const [nodes, setNodes] = useState<RichSymbol[]>([]);
   const [edges, setEdges] = useState<RichEdge[]>([]);
   const [undoAvailable, setUndoAvailable] = useState(false);
@@ -98,7 +108,6 @@ export const App: React.FC = () => {
   const [consoleRightTab, setConsoleRightTab] = useState<'context' | 'impact'>('context');
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
-  // Logger helper
   const addLog = useCallback((message: string, type: 'info' | 'success' | 'warning' | 'error' = 'info') => {
     const newEntry: LogEntry = {
       id: Math.random().toString(),
@@ -109,7 +118,7 @@ export const App: React.FC = () => {
     setLogs(prev => [newEntry, ...prev]);
   }, []);
 
-  // JSON-RPC Client implementation
+  // JSON-RPC call to /api
   const callRpc = useCallback(async (method: string, params: any = {}): Promise<any> => {
     try {
       const response = await fetch('/api', {
@@ -148,6 +157,7 @@ export const App: React.FC = () => {
       const state = await callRpc('web/state');
       if (state) {
         setFiles(state.files || {});
+        setSkeleton(state.skeleton || []);
         setNodes(state.nodes || []);
         setEdges(state.edges || []);
         setUndoAvailable(state.undo_available || false);
@@ -190,7 +200,7 @@ export const App: React.FC = () => {
     }
   }, [loadDashboardState]);
 
-  // Boot telemetry loader simulation — only plays once codebase is chosen
+  // Cycles the progress text while a codebase is opening
   useEffect(() => {
     if (stage !== 'opening') return;
     const bootSteps = [
@@ -207,7 +217,7 @@ export const App: React.FC = () => {
   // Load symbol-specific context, code, and blast radius
   const loadSymbolDetails = useCallback(async (symbolId: string) => {
     setActiveSymbol(symbolId);
-    setActiveHudTab('console'); // Swaps screen space to Monaco editor HUD console
+    setActiveHudTab('console'); // Show the code editor in the center panel
     addLog(`Loading telemetry vectors for '${symbolId.split('#').pop()}'`, 'info');
     
     try {
@@ -421,7 +431,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="hud-grid">
-      {/* Ultra-Minimalist Floating Header */}
+      {/* Header */}
       <header style={{ 
         display: 'flex', 
         justifyContent: 'space-between', 
@@ -506,7 +516,7 @@ export const App: React.FC = () => {
 
       {/* Main workspace panels */}
       <main className="hud-body-grid">
-        {/* Left Side: Directory schematics & searches */}
+        {/* Left: search and file tree */}
         <section className="hud-side-panel hud-panel">
           
           <div style={{ padding: '16px 0', borderBottom: '1px solid var(--quantum-faint)' }}>
@@ -518,7 +528,7 @@ export const App: React.FC = () => {
           </div>
           
           <div className="hud-panel-body">
-            <FileTree files={files} activeSymbol={activeSymbol} onSelectSymbol={loadSymbolDetails} />
+            <FileTree files={files} skeleton={skeleton} activeSymbol={activeSymbol} onSelectSymbol={loadSymbolDetails} />
           </div>
         </section>
 
@@ -565,9 +575,9 @@ export const App: React.FC = () => {
           )}
         </section>
 
-        {/* Right Side: Context lists & log entries */}
+        {/* Right: relations, blast radius, and log */}
         <section className="hud-side-panel" style={{ gap: '16px' }}>
-          {/* Diagnostic Context panel */}
+          {/* Relations / blast radius tabs */}
           <div className="hud-panel" style={{ flex: 3, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             <div className="hud-ch-tl hud-crosshair"></div>
             <div className="hud-ch-tr hud-crosshair"></div>
@@ -603,7 +613,7 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Audit Terminal log */}
+          {/* Transaction log */}
           <div className="hud-panel" style={{ flex: 2, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '16px' }}>
             <div className="hud-ch-tl hud-crosshair"></div>
             <div className="hud-ch-tr hud-crosshair"></div>

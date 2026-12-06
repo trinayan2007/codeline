@@ -92,7 +92,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({ nodeView, onSave, onRena
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
-      {/* HUD Header Details & Actions */}
+      {/* Header: symbol details and actions */}
       <div 
         style={{
           display: 'flex',
@@ -148,7 +148,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({ nodeView, onSave, onRena
         </div>
       </div>
 
-      {/* Editor Instance with J.A.R.V.I.S theme overrides */}
+      {/* Monaco editor */}
       <div style={{ flex: 1, position: 'relative', background: '#02040a' }}>
         <Editor
           height="100%"

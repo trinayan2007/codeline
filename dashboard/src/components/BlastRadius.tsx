@@ -92,7 +92,6 @@ export const BlastRadius: React.FC<BlastRadiusProps> = ({ symbolId, hits, onSele
                   position: 'relative'
                 }}
               >
-                {/* Tech corner accent */}
                 <div style={{ position: 'absolute', top: 0, right: 0, width: '4px', height: '4px', background: 'var(--neon-red)' }} />
                 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>

@@ -27,11 +27,7 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
   undoAvailable,
   onRefresh
 }) => {
-  // Every number here is derived straight from the current graph — no
-  // simulated/placeholder values, and no confidence spectrum either: every
-  // edge in this graph was resolved with certainty (ambiguous ones were
-  // refused outright, not linked with a low score), so there's nothing left
-  // to rank by reliability — just what kind of relationship it is.
+  // Node counts by kind (top 4) and edge counts by kind, from the current graph.
   const stats = useMemo(() => {
     const kindCounts: Record<string, number> = {};
     for (const n of nodes) {
@@ -50,7 +46,7 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', height: '100%' }}>
-      {/* Main system status readout */}
+      {/* Symbol count and undo status */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
         <div style={{ border: '1px solid rgba(6, 182, 212, 0.1)', padding: '12px', background: 'rgba(3,7,18,0.4)' }}>
           <div style={{ fontSize: '0.65rem', color: '#64748b', fontFamily: 'Orbitron', letterSpacing: '1px' }}>INDEXED SYMBOLS</div>
@@ -104,7 +100,7 @@ export const TelemetryPanel: React.FC<TelemetryPanelProps> = ({
         </div>
       </div>
 
-      {/* Audit execution button */}
+      {/* Refresh button */}
       <button
         className="hud-btn hud-btn-primary"
         onClick={onRefresh}

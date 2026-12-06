@@ -27,7 +27,7 @@ export const TransactionLogs: React.FC<TransactionLogsProps> = ({ logs, onUndo, 
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', height: '100%', overflow: 'hidden' }}>
-      {/* HUD Telemetry Connection & Undo Panel */}
+      {/* Connection status and undo */}
       <div 
         style={{
           display: 'flex',
@@ -71,7 +71,7 @@ export const TransactionLogs: React.FC<TransactionLogsProps> = ({ logs, onUndo, 
         </button>
       </div>
 
-      {/* Terminal logs list */}
+      {/* Log entries */}
       <div 
         style={{ 
           display: 'flex', 

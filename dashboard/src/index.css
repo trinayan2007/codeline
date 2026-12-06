@@ -1,17 +1,17 @@
-/* Sharingan Quantum Minimalist Styling System */
+/* Global dashboard styles */
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@200;300;400&family=Inter:wght@200;300;400&display=swap');
 
 :root {
   --bg-quantum-void: #000000;
   
-  /* Quantum Palette */
+  /* Colors */
   --quantum-white: #ffffff;
   --quantum-gold: #eab308;
   --quantum-dim: rgba(255, 255, 255, 0.4);
   --quantum-faint: rgba(255, 255, 255, 0.1);
   --quantum-gold-dim: rgba(234, 179, 8, 0.4);
   
-  /* Text styling */
+  /* Text colors */
   --text-primary: #ffffff;
   --text-secondary: rgba(255, 255, 255, 0.6);
   --text-muted: rgba(255, 255, 255, 0.3);
@@ -20,7 +20,7 @@
   --font-mono: 'JetBrains Mono', monospace;
   --font-sans: 'Inter', system-ui, sans-serif;
   
-  /* Glowing */
+  /* Glow shadows */
   --glow-white: 0 0 12px rgba(255, 255, 255, 0.25);
   --glow-gold: 0 0 12px rgba(234, 179, 8, 0.4);
   
@@ -43,7 +43,7 @@ body {
   width: 100vw;
 }
 
-/* Hidden JARVIS Elements */
+/* Hidden decorative elements */
 .scanline-overlay, 
 .hud-crosshair, 
 .hud-arc-reactor,
@@ -51,7 +51,7 @@ body {
   display: none !important;
 }
 
-/* Base Panel Override */
+/* Base panel */
 .hud-panel {
   background: transparent !important;
   border: none !important;
