@@ -69,6 +69,16 @@ interface LogEntry {
 
 type HudTab = 'visualizer' | 'console' | 'telemetry';
 
+// Per-run access token, injected by `codeline serve-web` into index.html as
+// <meta name="codeline-token">. Every /api request must send it.
+const CODELINE_TOKEN: string =
+  document.querySelector<HTMLMetaElement>('meta[name="codeline-token"]')?.content ?? '';
+
+const apiHeaders = (): Record<string, string> => ({
+  'Content-Type': 'application/json',
+  'X-Codeline-Token': CODELINE_TOKEN,
+});
+
 export const App: React.FC = () => {
   // ── Codebase picker state ──────────────────────────────────────────────────
   // 'picker'   : no codebase open yet, show the landing picker screen
@@ -123,7 +133,7 @@ export const App: React.FC = () => {
     try {
       const response = await fetch('/api', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: Math.floor(Math.random() * 1000),
@@ -181,7 +191,7 @@ export const App: React.FC = () => {
     try {
       const response = await fetch('/api', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'web/open', params: { path: path.trim() } })
       });
       const json = await response.json();
@@ -396,8 +406,9 @@ export const App: React.FC = () => {
           )}
 
           <div className="picker-hint">
-            Paste the absolute path to any local repository. Codeline will
-            index it and render the symbol graph.
+            Paste the path of the directory given to <code>codeline serve-web</code>,
+            or of a directory inside it. Codeline will index it and render the
+            symbol graph.
           </div>
 
           <div className="picker-supported">

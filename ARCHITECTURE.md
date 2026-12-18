@@ -139,18 +139,71 @@ incremental update with a full rebuild.
 
 ## Edits
 
-All edits go through `Mask`:
-1. Re-sync with disk.
-2. Check the caller's content hash (or, for `edit`, that the exact text still
-   occurs once).
-3. Splice the new bytes and parse the result; reject the edit if it no longer
-   parses.
-4. Write atomically (temp file + rename), update the index, save the snapshot.
-5. Return the new hash and the callers that may be affected.
+Every write goes through `Mask` and then through one transaction routine
+(`src/txn.rs`); no write tool touches the disk any other way.
 
-`rename` collects the definition, every resolved call site and matching import
-lines, validates every file, then writes them together. `undo` restores the
-files touched by the last edit.
+1. **Compute.** The tool re-syncs with disk, locates the node, checks the
+   caller's hash (or that the exact `old` text occurs once), splices the new
+   bytes, converts them to the file's line endings, and parses the result.
+   A change that does not parse is rejected. The result is a set of
+   whole-file changes, each recording the bytes it was computed from.
+2. **Policy.** Each path must stay inside the repository (no `..`, absolute
+   paths or symlinks that leave it), may not be inside `.git/`, `.codeline/`
+   or another hidden directory, may not be ignored by the repository's
+   ignore files, and, when it exists, must be a regular, writable file with
+   a single link. The write surface is no larger than what the index can read.
+3. **Lock and check.** An exclusive lock on `.codeline/lock` is taken, and
+   every file must still hold exactly the bytes the change was computed
+   from. A change made by another process in the meantime fails the edit
+   instead of being overwritten.
+4. **Stage.** New content goes to a temp file next to the target, with a
+   random name, created exclusively (a planted file or symlink makes it
+   fail rather than be followed), with the target's permissions, and synced.
+5. **Journal.** The transaction, with the before and after content of every
+   file, is written to `.codeline/journal/<seq>/` as `pending`.
+6. **Apply.** Temp files are renamed into place. If any step fails, the
+   files already changed are restored and the entry is marked `rolled_back`,
+   so either every file changes or none does.
+7. **Finish.** Directories are synced, the entry is marked `done`, and a line
+   is appended to `.codeline/journal.log` (time, label, files, hashes).
+
+The lock lives in `.codeline/` at the git top level, so servers on a
+repository and on one of its subdirectories exclude each other. A path that
+goes through a symlink is refused, so the policy is checked where the write
+actually lands.
+
+Journal entries are signed with a per-user key kept outside the repository
+(`~/.config/codeline/journal.key`), bound to the repository path. Unsigned
+or tampered entries, such as a journal committed into a cloned repository,
+are ignored by recovery, undo and history, and stored file copies must match
+the hashes in the signed entry. If the key cannot be read, edits are refused
+with that reason rather than made without a journal. Journal files are
+readable only by the owner, `.codeline/` is 0700 and git-ignored by its own
+`.gitignore`, and nothing is created until the first write.
+
+A crash between 5 and 7 leaves a `pending` entry. Before the first edit of
+a writable mask (never in read-only mode), such files are restored, but
+only where they still hold exactly what the transaction wrote; a file
+changed after the crash is kept. Leftover temp files are removed.
+
+The journal keeps the last 50 transactions. `undo` steps back through the
+caller's own transactions newest first (one session per MCP client over
+HTTP, per process over stdio; after a restart, the newest transaction of
+any session), each as a new transaction, and stops at the first one whose
+files have changed since, so a later change is never lost. `history` lists
+them.
+
+`dry_run` runs steps 1 and 2 and returns a unified diff without writing.
+In read-only mode every write tool fails.
+
+`rename` collects the definition, every resolved call site and matching
+import lines, and writes them as one transaction.
+
+Reads go through the same path checks. `edit` by file only accepts files
+the index knows, so ignored or hidden files cannot be read or probed
+through error messages. `grep` compiles patterns with a size limit and
+stops after 5 seconds. `changes` runs git with hooks, fsmonitor, external
+diff, textconv, pager and system/global config disabled.
 
 ## Adding a language
 

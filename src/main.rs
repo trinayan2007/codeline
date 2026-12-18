@@ -44,26 +44,39 @@ enum Cmd {
     /// Dump every node as JSON.
     Dump { path: PathBuf },
     /// Serve the index over MCP. Default: stdio. With --http: streamable HTTP
-    /// on the given port; a bearer token is always required.
+    /// on 127.0.0.1:<port>/mcp; a bearer token is always required.
     Serve {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Serve over HTTP on this port instead of stdio.
         #[arg(long)]
         http: Option<u16>,
-        /// Bearer token HTTP clients must send. Generated and printed when omitted.
+        /// HTTP: read the bearer token (16+ characters) from this file.
+        /// Without it, the CODELINE_TOKEN environment variable is used; with
+        /// neither, a token is generated and printed once at startup.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// HTTP: the bearer token on the command line. Visible to other
+        /// users in the process list; prefer CODELINE_TOKEN or --token-file.
         #[arg(long)]
         token: Option<String>,
+        /// Leave out and refuse every tool that writes files.
+        #[arg(long)]
+        read_only: bool,
     },
-    /// Set up a repo for MCP clients: writes (merges) .mcp.json.
+    /// Set up a repo for MCP clients: writes (merges) .mcp.json and adds
+    /// .codeline/ to .gitignore.
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Also add a short "use the codeline tools" section to CLAUDE.md.
         #[arg(long)]
         claude_md: bool,
-        /// Also add .codeline/ to .gitignore.
+        /// Do not add .codeline/ to .gitignore.
         #[arg(long)]
+        no_gitignore: bool,
+        /// Accepted for compatibility; adding .codeline/ is now the default.
+        #[arg(long, hide = true)]
         gitignore: bool,
     },
     /// Show token usage recorded for Codeline tool calls.
@@ -71,13 +84,36 @@ enum Cmd {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Serve the interactive web UI and API.
+    /// Serve the interactive web UI and API on 127.0.0.1. Prints the URL to
+    /// open, which carries a token generated for this run. Only <path> and
+    /// its subdirectories can be opened.
     ServeWeb {
         #[arg(default_value = ".")]
         path: PathBuf,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Refuse every tool that writes files.
+        #[arg(long)]
+        read_only: bool,
     },
+}
+
+/// Warns when a token file can be read by other users (Unix only).
+fn warn_if_shared(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "codeline: warning: {} is readable by other users; consider `chmod 600`",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn main() -> Result<()> {
@@ -178,18 +214,41 @@ fn main() -> Result<()> {
             nodes.sort_by(|a, b| a.id.cmp(&b.id)); // stable output order
             println!("{}", serde_json::to_string_pretty(&nodes)?);
         }
-        Cmd::Serve { path, http, token } => match http {
-            Some(port) => codeline::mcp::serve_http(&path, port, token)?,
-            None => codeline::mcp::serve(&path)?,
+        Cmd::Serve { path, http, token_file, token, read_only } => match http {
+            Some(port) => {
+                use codeline::netguard::{resolve_token, TokenSource};
+                let env = std::env::var("CODELINE_TOKEN").ok();
+                let (token, source) = resolve_token(token.as_deref(), token_file.as_deref(), env.as_deref())?;
+                match source {
+                    TokenSource::Flag => eprintln!(
+                        "codeline: warning: --token is visible to other users in the process list; \
+                         use the CODELINE_TOKEN environment variable or --token-file instead"
+                    ),
+                    TokenSource::Generated => eprintln!(
+                        "codeline: no token given (CODELINE_TOKEN or --token-file); generated one for this run:\n  {token}"
+                    ),
+                    TokenSource::File | TokenSource::Env => {}
+                }
+                if let Some(f) = &token_file {
+                    warn_if_shared(f);
+                }
+                codeline::mcp::serve_http(&path, port, &token, read_only)?
+            }
+            None => {
+                if token.is_some() || token_file.is_some() {
+                    eprintln!("codeline: --token and --token-file only apply with --http; ignored");
+                }
+                codeline::mcp::serve(&path, read_only)?
+            }
         },
-        Cmd::Init { path, claude_md, gitignore } => {
-            println!("{}", codeline::usage::init(&path, claude_md, gitignore)?);
+        Cmd::Init { path, claude_md, no_gitignore, gitignore: _ } => {
+            println!("{}", codeline::usage::init(&path, claude_md, !no_gitignore)?);
         }
         Cmd::Stats { path } => {
             print!("{}", codeline::usage::stats(&path)?);
         }
-        Cmd::ServeWeb { path, port } => {
-            codeline::web_server::serve(&path, port)?;
+        Cmd::ServeWeb { path, port, read_only } => {
+            codeline::web_server::serve(&path, port, read_only)?;
         }
     }
     Ok(())

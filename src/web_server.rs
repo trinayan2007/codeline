@@ -2,12 +2,20 @@
 //! and handles JSON-RPC requests on `/api`.
 //!
 //! The server can start without an open codebase; the `web/open` call opens
-//! a local directory at runtime and replaces the active mask.
+//! a directory at runtime and replaces the active mask. Only the directory
+//! given on the command line and its subdirectories can be opened.
 //!
-//! Because it can read and edit any opened directory, it binds 127.0.0.1,
-//! rejects requests whose Host or Origin is not local (DNS rebinding,
-//! cross-site POSTs), accepts only JSON bodies, and serves static files only
-//! from inside `dashboard/dist`.
+//! Because it can read and edit the opened directory:
+//!   * it binds 127.0.0.1 and rejects a non-local Host (DNS rebinding);
+//!   * a token is generated per run. Every `/api` request must send it as
+//!     `X-Codeline-Token`. The page gets it injected into `index.html`, which
+//!     is only served with the token in the URL (`/?token=...`, printed at
+//!     startup), so another local process cannot fetch it from the page;
+//!   * the only Origin accepted (and the only one named in CORS headers) is
+//!     the dashboard's own, `http://localhost:<port>` or
+//!     `http://127.0.0.1:<port>`;
+//!   * it accepts only JSON bodies, and serves static files only from inside
+//!     `dashboard/dist`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,17 +27,37 @@ use crate::mask::Mask;
 use crate::mcp::call_tool;
 use crate::netguard;
 
-/// Runs the web UI server on 127.0.0.1:`port`. If `root` is not `.`, that
-/// directory is opened at startup.
-pub fn serve(root: &Path, port: u16) -> Result<()> {
+/// Header carrying the per-run token on `/api` requests.
+pub const TOKEN_HEADER: &str = "X-Codeline-Token";
+
+/// Runs the web UI server on 127.0.0.1:`port`. `root` bounds what `web/open`
+/// may open; if it is not `.`, it is also opened at startup. With
+/// `read_only`, every opened mask refuses writes.
+pub fn serve(root: &Path, port: u16, read_only: bool) -> Result<()> {
+  let base = root
+    .canonicalize()
+    .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", root.display()))?;
+  if !base.is_dir() {
+    anyhow::bail!("{} is not a directory", base.display());
+  }
   let addr = format!("127.0.0.1:{}", port);
   let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("Failed to start server: {}", e))?;
+  let token = netguard::random_token();
+  let own_origins = [format!("http://localhost:{port}"), format!("http://127.0.0.1:{port}")];
+
+  let open_mask = |dir: &Path| -> Result<Mask> {
+    let mut m = Mask::open(dir)?;
+    if read_only {
+      m.set_read_only(true);
+    }
+    Ok(m)
+  };
 
   // No mask when `root` is `.`; the UI opens one with web/open.
   let initial_root = if root.to_str().map(|s| s == ".").unwrap_or(false) {
     None
   } else {
-    Some(Mask::open(root)?)
+    Some(open_mask(&base)?)
   };
   let mut mask_opt: Option<Mask> = initial_root;
   // Locate dashboard/dist from the executable's directory so serve-web works
@@ -41,29 +69,51 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
   let dist_root = find_dist_root(&exe_dir);
   let dist_canon = dist_root.canonicalize().unwrap_or_else(|_| dist_root.clone());
 
-  eprintln!("Codeline Web UI Server running on http://localhost:{}...", port);
-  eprintln!("Open the URL in your browser, then choose a local codebase to index.");
+  eprintln!(
+    "Codeline Web UI on http://localhost:{port}/ serving {}{}",
+    base.display(),
+    if read_only { " (read-only)" } else { "" }
+  );
+  eprintln!("Open this URL in your browser (it carries this run's access token):");
+  eprintln!("  {}", dashboard_url(port, &token));
 
   for mut request in server.incoming_requests() {
     let url = request.url().to_string();
     let method = request.method().clone();
+    let path_part = url.split('?').next().unwrap_or("/").to_string();
 
-    // Reject non-local Host or Origin.
-    if !netguard::is_local_request(&request) {
-      let _ = request.respond(Response::from_string("forbidden: non-local Host or Origin").with_status_code(403));
+    // Reject a non-local Host, and any Origin but the dashboard's own.
+    let host_ok = netguard::header_value(&request, "host").map_or(false, |h| netguard::is_local_host(&h));
+    let origin = netguard::header_value(&request, "origin");
+    let origin_ok = origin.as_deref().map_or(true, |o| is_own_origin(o, &own_origins));
+    if !host_ok || !origin_ok {
+      let _ = request.respond(Response::from_string("forbidden: non-local Host or foreign Origin").with_status_code(403));
       continue;
     }
 
-    // CORS preflight (origin already verified local above).
+    // CORS preflight. Same-origin requests never need one; answer without
+    // granting anything beyond the dashboard's own origin.
     if method == Method::Options {
       let mut response = Response::empty(204);
-      add_cors_headers(&mut response, netguard::header_value(&request, "origin").as_deref());
+      add_cors_headers(&mut response, origin.as_deref());
       let _ = request.respond(response);
       continue;
     }
 
     // JSON-RPC API.
-    if url == "/api" && method == Method::Post {
+    if path_part == "/api" {
+      let given = netguard::header_value(&request, TOKEN_HEADER).unwrap_or_default();
+      if !netguard::ct_eq(given.trim().as_bytes(), token.as_bytes()) {
+        let response = Response::from_string(r#"{"error":"missing or wrong X-Codeline-Token"}"#)
+          .with_status_code(401)
+          .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+        let _ = request.respond(response);
+        continue;
+      }
+      if method != Method::Post {
+        let _ = request.respond(Response::from_string("POST only").with_status_code(405));
+        continue;
+      }
       if !netguard::is_json(&request) {
         let _ = respond_error(request, -32600, "Content-Type must be application/json");
         continue;
@@ -98,9 +148,20 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
           send_json(request, &response_val);
           continue;
         }
-        let new_root = PathBuf::from(path_str);
+        let new_root = match confine(&base, path_str) {
+          Ok(p) => p,
+          Err(e) => {
+            let response_val = json!({
+              "jsonrpc": "2.0",
+              "id": id,
+              "error": { "code": -32602, "message": format!("Cannot open path: {e}") }
+            });
+            send_json(request, &response_val);
+            continue;
+          }
+        };
         eprintln!("codeline web: opening codebase at {}", new_root.display());
-        match Mask::open(&new_root) {
+        match open_mask(&new_root) {
           Ok(new_mask) => {
             let sym_count = new_mask.index.graph.node_count();
             let edge_count = new_mask.index.graph.edge_count();
@@ -111,7 +172,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
               "id": id,
               "result": {
                 "ok": true,
-                "path": path_str,
+                "path": new_root.to_string_lossy(),
                 "symbols": sym_count,
                 "edges": edge_count
               }
@@ -204,7 +265,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
                 })
               }).collect();
 
-              let undo_val = mask.undo_available();
+              let undo_val = mask.undo_available() && !mask.is_read_only();
 
               json!({
                 "jsonrpc": "2.0",
@@ -214,7 +275,8 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
                   "skeleton": skeleton,
                   "nodes": nodes_list,
                   "edges": edges_list,
-                  "undo_available": undo_val
+                  "undo_available": undo_val,
+                  "read_only": mask.is_read_only()
                 }
               })
             }
@@ -244,11 +306,15 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
       continue;
     }
 
-    // Static files.
+    // Static files: GET only.
+    if method != Method::Get && method != Method::Head {
+      let _ = request.respond(Response::from_string("method not allowed").with_status_code(405));
+      continue;
+    }
     let mut file_path = dist_root.clone();
 
     // Strip the query string and leading slashes.
-    let clean_url = url.split('?').next().unwrap_or("/").trim_start_matches('/');
+    let clean_url = path_part.trim_start_matches('/');
     if clean_url.is_empty() || clean_url == "index.html" {
       file_path.push("index.html");
     } else {
@@ -262,6 +328,7 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
     if !inside || file_path.is_dir() {
       file_path = dist_root.join("index.html");
     }
+    let is_index = file_path.file_name().map_or(false, |n| n == "index.html");
 
     if !file_path.exists() {
       let body = "Codeline UI Static Assets Missing.\n\n\
@@ -274,6 +341,34 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
         .with_status_code(404)
         .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]).unwrap());
       let _ = request.respond(response);
+      continue;
+    }
+
+    // index.html carries the token, so it is served only to a request that
+    // already has it in the URL (the link printed at startup).
+    if is_index {
+      if !query_token_ok(&url, &token) {
+        let body = "Codeline dashboard: open the URL printed in the terminal where \
+                    `codeline serve-web` is running (it ends in ?token=...).";
+        let response = Response::from_string(body)
+          .with_status_code(401)
+          .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]).unwrap());
+        let _ = request.respond(response);
+        continue;
+      }
+      match fs::read_to_string(&file_path) {
+        Ok(html) => {
+          let response = Response::from_string(inject_token(&html, &token))
+            .with_status_code(200)
+            .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Referrer-Policy"[..], &b"no-referrer"[..]).unwrap());
+          let _ = request.respond(response);
+        }
+        Err(_) => {
+          let _ = request.respond(Response::from_string("Internal server error reading index.html.").with_status_code(500));
+        }
+      }
       continue;
     }
 
@@ -291,6 +386,68 @@ pub fn serve(root: &Path, port: u16) -> Result<()> {
   }
 
   Ok(())
+}
+
+/// The URL to open: the dashboard with this run's token in the query.
+fn dashboard_url(port: u16, token: &str) -> String {
+  format!("http://localhost:{port}/?token={token}")
+}
+
+/// True if `origin` is exactly one of the dashboard's own origins.
+fn is_own_origin(origin: &str, own: &[String]) -> bool {
+  let o = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+  own.iter().any(|x| *x == o)
+}
+
+/// True if the URL's query has `token=<token>`.
+fn query_token_ok(url: &str, token: &str) -> bool {
+  let Some((_, query)) = url.split_once('?') else { return false };
+  query
+    .split('&')
+    .filter_map(|kv| kv.split_once('='))
+    .any(|(k, v)| k == "token" && netguard::ct_eq(v.as_bytes(), token.as_bytes()))
+}
+
+/// Inserts the token into `html` as `<meta name="codeline-token">` (read by
+/// the dashboard and sent as `X-Codeline-Token`), plus a no-referrer policy
+/// so the token in the page URL is not sent to other sites. The token is
+/// hex, so it needs no escaping.
+pub fn inject_token(html: &str, token: &str) -> String {
+  let tag = format!(
+    "<meta name=\"codeline-token\" content=\"{token}\" />\n    <meta name=\"referrer\" content=\"no-referrer\" />\n  "
+  );
+  match html.find("</head>") {
+    Some(i) => format!("{}{}{}", &html[..i], tag, &html[i..]),
+    None => format!("{tag}{html}"),
+  }
+}
+
+/// Resolves `requested` (absolute, or relative to `base`) and returns it if
+/// it is `base` or a directory inside it, after following symlinks.
+pub fn confine(base: &Path, requested: &str) -> Result<PathBuf> {
+  let p = Path::new(requested.trim());
+  let joined = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+  let canon = joined
+    .canonicalize()
+    .map_err(|e| anyhow::anyhow!("{}: {e}", joined.display()))?;
+  if !canon.starts_with(base) {
+    anyhow::bail!(
+      "{} is outside {}; restart serve-web with that directory to open it",
+      canon.display(),
+      base.display()
+    );
+  }
+  if !canon.is_dir() {
+    anyhow::bail!("{} is not a directory", canon.display());
+  }
+  // A hidden directory such as `.git` or `.codeline` is never a project
+  // root: opening it would bypass the mask's write policy for its contents.
+  if let Ok(rel) = canon.strip_prefix(base) {
+    if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+      anyhow::bail!("{} is a hidden directory and cannot be opened as a project", canon.display());
+    }
+  }
+  Ok(canon)
 }
 
 /// Searches `exe_dir` and up to 7 ancestors for `dashboard/dist`. Falls back
@@ -324,16 +481,18 @@ fn send_json(request: tiny_http::Request, val: &Value) {
   let _ = request.respond(response);
 }
 
-/// Echoes the request's Origin (already verified local), never `*`, so a dev
-/// server on another localhost port can call the API.
+/// Names the request's Origin in CORS headers. Requests reach this point
+/// only when the Origin is absent or the dashboard's own (checked in
+/// `serve`), so no other origin is ever allowed; never `*`.
 fn add_cors_headers<R: std::io::Read>(response: &mut Response<R>, origin: Option<&str>) {
   if let Some(o) = origin {
     if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()) {
       response.add_header(h);
     }
+    response.add_header(Header::from_bytes(&b"Vary"[..], &b"Origin"[..]).unwrap());
   }
   response.add_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"POST, GET, OPTIONS"[..]).unwrap());
-  response.add_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, Authorization"[..]).unwrap());
+  response.add_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-Codeline-Token"[..]).unwrap());
 }
 
 fn respond_error(request: tiny_http::Request, code: i64, message: &str) -> std::io::Result<()> {

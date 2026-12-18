@@ -376,6 +376,16 @@ impl Index {
         root.join(".codeline").join("index.json")
     }
 
+    /// The `.codeline` directory may be used: absent, or a real directory.
+    /// A symlink (which could point reads or writes outside the repo) or any
+    /// other file type is refused.
+    pub fn state_dir_usable(root: &Path) -> bool {
+        match fs::symlink_metadata(root.join(".codeline")) {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(meta) => meta.file_type().is_dir(),
+        }
+    }
+
     /// Writes the index snapshot atomically (temp file, then rename). Errors
     /// are returned for the caller to log; a missing snapshot means a rebuild.
     pub fn save(&self, root: &Path) -> Result<()> {
@@ -436,11 +446,23 @@ impl Index {
                 .map(|(f, v)| (f.clone(), v.clone()))
                 .collect(),
         };
+        if !Self::state_dir_usable(root) {
+            anyhow::bail!(
+                "{} is a symlink or not a directory; not saving (the index stays in memory)",
+                root.join(".codeline").display()
+            );
+        }
         let path = Self::snapshot_path(root);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Refuse a symlinked index.json or temp file, too.
         let tmp = path.with_extension("tmp");
+        for p in [&path, &tmp] {
+            if fs::symlink_metadata(p).map_or(false, |m| m.file_type().is_symlink()) {
+                anyhow::bail!("{} is a symlink; not saving", p.display());
+            }
+        }
         fs::write(&tmp, serde_json::to_vec(&snap)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
@@ -449,10 +471,33 @@ impl Index {
     /// Restores the index from its snapshot. Returns `None` if the snapshot is
     /// missing, unreadable, or a different version. Follow with `refresh()`
     /// to pick up changes made on disk since the snapshot.
+    ///
+    /// The snapshot is not trusted: if it names any path that is absolute,
+    /// contains `..` or `\`, or that the walker would not list (ignored,
+    /// a symlink, deleted, outside the repo), or a text range that is not
+    /// UTF-8, it is discarded (`None`) and the caller rebuilds. If
+    /// `.codeline` is a symlink, nothing is read from it.
     pub fn load(root: &Path) -> Option<Index> {
-        let bytes = fs::read(Self::snapshot_path(root)).ok()?;
+        if !Self::state_dir_usable(root) {
+            eprintln!(
+                "codeline: warning: {} is a symlink or not a directory; ignoring it, \
+                 building the index in memory without saving",
+                root.join(".codeline").display()
+            );
+            return None;
+        }
+        let path = Self::snapshot_path(root);
+        if fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink()) {
+            eprintln!("codeline: warning: {} is a symlink; ignoring it", path.display());
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
         let snap: Snapshot = serde_json::from_slice(&bytes).ok()?;
         if snap.version != store::SNAPSHOT_VERSION {
+            return None;
+        }
+        if let Err(bad) = snapshot_paths_trusted(root, &snap) {
+            eprintln!("codeline: snapshot names a path the walker does not list (`{bad}`); rebuilding");
             return None;
         }
 
@@ -477,7 +522,9 @@ impl Index {
                     && dto.kind != crate::types::SymbolKind::Dir;
                 if carries_text {
                     if let Some(slice) = bytes.get(dto.span.start_byte..dto.span.end_byte) {
-                        dto.body = String::from_utf8_lossy(slice).into_owned();
+                        // A range that is not UTF-8 means the snapshot does not
+                        // match the file; rebuild rather than shift offsets.
+                        dto.body = std::str::from_utf8(slice).ok()?.to_string();
                     }
                 }
                 index.graph.add_node(dto.into_node()?);
@@ -806,8 +853,22 @@ fn load_file(abs: &Path, rel: &str, size: u64, mtime_ns: i128) -> Option<([u8; 3
         return Some((hash, art));
     }
     if let Some(language) = lang::detect(abs) {
-        let source = String::from_utf8_lossy(&bytes);
-        return Some((hash, extract::extract(rel, language, &source)));
+        // Spans are byte offsets into the file. A lossy decode would replace
+        // each invalid byte with a 3-byte U+FFFD and shift every later
+        // offset, so reads and edits would address the wrong bytes. Such
+        // files are indexed whole and opaque: no symbols, not editable.
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            let mut art = extract::extract_opaque(rel, bytes.len() as u64);
+            if let Some(n) = art.nodes.first_mut() {
+                n.signature = format!(
+                    "{} file that is not valid UTF-8, {} bytes (not indexed, not editable)",
+                    language.name,
+                    bytes.len()
+                );
+            }
+            return Some((hash, art));
+        };
+        return Some((hash, extract::extract(rel, language, source)));
     }
     let is_text = !bytes.iter().take(8192).any(|&b| b == 0) && std::str::from_utf8(&bytes).is_ok();
     let art = if is_text && (bytes.len() as u64) <= TEXT_BODY_CAP {
@@ -816,6 +877,76 @@ fn load_file(abs: &Path, rel: &str, size: u64, mtime_ns: i128) -> Option<([u8; 3
         extract::extract_opaque(rel, bytes.len() as u64)
     };
     Some((hash, art))
+}
+
+/// A repo-relative path as the walker writes it: not empty, not absolute,
+/// forward slashes only, no `.`, `..` or empty segments, no NUL.
+fn is_plain_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && !p.contains('\0')
+        && !(p.len() >= 2 && p.as_bytes()[1] == b':') // `C:...`
+        && p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Checks every path a snapshot names against what the walker lists now.
+/// `Err(path)` names the first one that is malformed or not listed.
+fn snapshot_paths_trusted(root: &Path, snap: &Snapshot) -> std::result::Result<(), String> {
+    let files: HashSet<String> = walk::walk(root).into_iter().map(|d| d.rel_path).collect();
+    let mut dirs: HashSet<String> = HashSet::new();
+    for f in &files {
+        let mut p = f.as_str();
+        while let Some((parent, _)) = p.rsplit_once('/') {
+            if !dirs.insert(format!("{parent}/")) {
+                break;
+            }
+            p = parent;
+        }
+    }
+    let file_ok = |f: &str| is_plain_rel_path(f) && files.contains(f);
+    let check = |f: &str| if file_ok(f) { Ok(()) } else { Err(f.to_string()) };
+
+    for (f, _) in &snap.digests {
+        check(f)?;
+    }
+    for (f, _, _) in &snap.stats {
+        check(f)?;
+    }
+    for n in &snap.nodes {
+        if n.kind == SymbolKind::Dir {
+            let ok = n.id == n.file
+                && is_plain_rel_path(n.file.trim_end_matches('/'))
+                && dirs.contains(&n.file);
+            if !ok {
+                return Err(n.file.clone());
+            }
+            continue;
+        }
+        check(&n.file)?;
+        // The id embeds the file path; it must name the same file.
+        if n.id != n.file && !n.id.starts_with(&format!("{}#", n.file)) {
+            return Err(n.id.clone());
+        }
+    }
+    for (f, refs) in &snap.refs {
+        check(f)?;
+        for r in refs {
+            check(&r.file)?;
+        }
+    }
+    for f in snap
+        .imports
+        .iter()
+        .map(|(f, _)| f)
+        .chain(snap.heritage.iter().map(|(f, _)| f))
+        .chain(snap.bindings.iter().map(|(f, _)| f))
+        .chain(snap.reexports.iter().map(|(f, _)| f))
+        .chain(snap.style_refs.iter().map(|(f, _)| f))
+    {
+        check(f)?;
+    }
+    Ok(())
 }
 
 fn stat_of(path: &Path) -> (i128, u64) {

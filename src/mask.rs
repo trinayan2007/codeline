@@ -42,16 +42,21 @@ fn check_syntax(file: &str, bytes: &[u8]) -> Result<()> {
 const IMPACT_LIMIT: usize = 25;
 const IMPACT_DEPTH: u32 = 3;
 const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Time limit for one grep call.
+const GREP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Mask {
     pub index: Index,
     root: PathBuf,
-    /// Previous bytes of the files touched by the last transaction.
-    /// `None` = the file did not exist before (undo deletes it).
-    undo: Vec<(String, Option<Vec<u8>>)>,
-    /// What the last transaction left on disk, per file (`None` = deleted).
-    /// Undo refuses to restore over a file that has changed since.
-    undo_after: Vec<(String, Option<[u8; 32]>)>,
+    /// Every write goes through a transaction recorded here (see `txn`).
+    journal: crate::txn::Journal,
+    /// Refuse every write tool.
+    read_only: bool,
+    /// Compute writes but do not apply them; the diff is kept in `last_diff`.
+    dry_run: bool,
+    last_diff: Option<String>,
+    /// Whether `recover_once` has run.
+    recovered: bool,
     /// Unsaved snapshot changes. The snapshot is written at most every
     /// `SAVE_EVERY`, and on drop.
     dirty: bool,
@@ -279,30 +284,28 @@ impl Mask {
                 built
             }
         };
+        // Recovery of an interrupted edit runs before the first write, not
+        // here, so a read-only server never changes anything.
+        // Nothing is created on disk until the first write.
+        let journal = crate::txn::Journal::open(&root, false);
         Ok(Mask {
             index,
             root,
-            undo: Vec::new(),
-            undo_after: Vec::new(),
+            journal,
+            read_only: false,
+            dry_run: false,
+            last_diff: None,
+            recovered: false,
             dirty: false,
             last_save: std::time::Instant::now(),
             search_index: None,
         })
     }
 
-    /// Called after a mutation: records the hash of each touched file as left
-    /// on disk (checked by `undo`) and marks the snapshot dirty, saving it if
+    /// Called after a mutation: marks the snapshot dirty, saving it if
     /// `SAVE_EVERY` has elapsed. A stale snapshot is reconciled by `refresh`
     /// on the next start.
     fn persist(&mut self) {
-        self.undo_after = self
-            .undo
-            .iter()
-            .map(|(f, _)| {
-                let after = self.abs_path(f).ok().and_then(|p| fs::read(p).ok());
-                (f.clone(), after.map(|b| crate::hashing::hash_bytes(&b)))
-            })
-            .collect();
         self.dirty = true;
         if self.last_save.elapsed() >= SAVE_EVERY {
             self.save_now();
@@ -329,12 +332,127 @@ impl Mask {
     /// Re-index files changed on disk since the last sync. Returns the counts
     /// reported by `Index::refresh`.
     pub fn sync(&mut self) -> Result<(usize, usize)> {
+        // A writable mask first finishes off an interrupted transaction, so
+        // every edit is computed from the recovered files.
+        if !self.read_only {
+            self.recover_once()?;
+        }
         self.index.refresh(&self.root)
     }
 
     /// Is there a transaction that `undo()` could revert?
     pub fn undo_available(&self) -> bool {
-        !self.undo.is_empty()
+        self.journal.entries().iter().any(|e| e.state == "done" && !e.label.starts_with("undo"))
+    }
+
+    /// In read-only mode every write tool fails.
+    pub fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+    }
+
+    /// Records later edits under `session` and scopes undo to it (one
+    /// session per MCP client).
+    pub fn set_session(&mut self, session: &str) {
+        self.journal.set_session(session);
+    }
+
+    /// Restores files left changed by an interrupted transaction (see
+    /// `txn::Journal::recover`). Runs once, before the first write.
+    fn recover_once(&mut self) -> Result<()> {
+        if self.recovered {
+            return Ok(());
+        }
+        self.recovered = true;
+        let restored = self.journal.recover();
+        if !restored.is_empty() {
+            eprintln!("codeline: restored files from an interrupted edit: {}", restored.join(", "));
+            self.index.refresh(&self.root)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// In dry-run mode write tools compute their change and return a receipt
+    /// without writing; the unified diff is available from `take_diff`.
+    pub fn set_dry_run(&mut self, on: bool) {
+        self.dry_run = on;
+    }
+
+    /// The diff produced by the last dry-run write, if any.
+    pub fn take_diff(&mut self) -> Option<String> {
+        self.last_diff.take()
+    }
+
+    /// Recent transactions, newest first: (seq, unix time, label, state, files).
+    pub fn history(&self, limit: usize) -> Vec<(u64, u64, String, String, Vec<String>)> {
+        let mut out: Vec<_> = self
+            .journal
+            .entries()
+            .into_iter()
+            .map(|e| (e.seq, e.time, e.label, e.state, e.files.into_iter().map(|f| f.file).collect()))
+            .collect();
+        out.reverse();
+        out.truncate(limit);
+        out
+    }
+
+    /// The single write path: applies `changes` as one transaction (or, in
+    /// dry-run mode, records their diff) and re-indexes the touched files.
+    /// Returns true for a dry run, where nothing was written.
+    fn apply(&mut self, label: &str, changes: Vec<crate::txn::Change>) -> Result<bool> {
+        if self.read_only {
+            bail!("this server is read-only — write tools are disabled");
+        }
+        if !self.dry_run {
+            self.journal.ensure();
+            if let Some(why) = &self.journal.disabled {
+                bail!("edits are disabled: {why} — fix that and retry; nothing was written");
+            }
+            self.recover_once()?;
+        }
+        if self.dry_run {
+            let diff: String = changes
+                .iter()
+                .map(|c| crate::txn::unified_diff(&c.file, c.before.as_deref(), c.after.as_deref()))
+                .collect();
+            self.last_diff = Some(diff);
+            return Ok(true);
+        }
+        if let Err(e) = crate::txn::commit(&self.journal, label, &changes) {
+            // A failed rollback leaves a pending entry: recover it next time.
+            self.recovered = false;
+            return Err(e);
+        }
+        // The files are written: from here on nothing may turn this into an
+        // error, or the caller would believe a committed edit failed.
+        let updated: Vec<String> = changes.iter().filter(|c| c.after.is_some()).map(|c| c.file.clone()).collect();
+        let deleted: Vec<String> = changes.iter().filter(|c| c.after.is_none()).map(|c| c.file.clone()).collect();
+        if let Err(e) = self.index.update(&self.root, &updated, &deleted) {
+            eprintln!("codeline: re-indexing after a committed edit failed ({e}); doing a full refresh");
+            if let Err(e) = self.index.refresh(&self.root) {
+                eprintln!("codeline: refresh failed too ({e}); the next call will retry");
+            }
+        }
+        self.persist();
+        Ok(false)
+    }
+
+    /// The receipt a dry run returns: nothing changed.
+    fn dry_receipt(&self, symbol: &str) -> EditReceipt {
+        EditReceipt {
+            ok: true,
+            symbol: symbol.to_string(),
+            new_hash: None,
+            id_changed: false,
+            new_ids: Vec::new(),
+            impact: Vec::new(),
+            broken: Vec::new(),
+            references: Vec::new(),
+            warnings: vec!["dry run — nothing was written".into()],
+        }
     }
 
     // -- reading ------------------------------------------------------------
@@ -362,9 +480,16 @@ impl Mask {
     /// skipped. Returns up to `limit` hits and the total match count.
     pub fn grep(&mut self, pattern: &str, path: Option<&str>, limit: usize) -> Result<(Vec<GrepHit>, usize)> {
         self.sync()?;
-        let re = regex::Regex::new(pattern)
-            .or_else(|_| regex::Regex::new(&regex::escape(pattern)))
-            .map_err(|e| anyhow!("bad pattern: {e}"))?;
+        // Bounded compile size; an invalid pattern is searched as a literal,
+        // but a pattern too large to compile is refused rather than silently
+        // replaced.
+        let build = |p: &str| regex::RegexBuilder::new(p).size_limit(1 << 20).dfa_size_limit(1 << 20).build();
+        let re = match build(pattern) {
+            Ok(re) => re,
+            Err(regex::Error::CompiledTooBig(_)) => bail!("pattern is too complex — simplify it"),
+            Err(_) => build(&regex::escape(pattern)).map_err(|e| anyhow!("bad pattern: {e}"))?,
+        };
+        let started = std::time::Instant::now();
         let vendored = self.vendored_files();
         let g = &self.index.graph;
         let mut files: Vec<&Node> = g
@@ -382,6 +507,9 @@ impl Mask {
         let mut hits = Vec::new();
         let mut total = 0usize;
         for f in files {
+            if started.elapsed() > GREP_BUDGET {
+                bail!("grep stopped after {}s — narrow the pattern or pass a path", GREP_BUDGET.as_secs());
+            }
             let Ok(bytes) = self.read_file(&f.id) else { continue };
             let text = String::from_utf8_lossy(&bytes);
             let owners = by_file.get(f.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
@@ -410,13 +538,21 @@ impl Mask {
     /// `old` in `file`. Errors if `old` is missing or occurs more than once.
     pub fn owner_of_text(&mut self, file: &str, old: &str) -> Result<String> {
         self.sync()?;
-        let file = file.trim_start_matches("./");
+        let file = file.trim().trim_start_matches("./");
         if old.is_empty() {
             bail!("`old` is empty");
         }
+        // Only files the index knows: ignored, hidden and unindexed files are
+        // neither readable nor probeable through error messages.
+        match self.index.graph.node(file) {
+            Some(n) if n.kind == SymbolKind::File && n.lang != crate::lang::OPAQUE_LANG => {}
+            _ => bail!("`{file}` is not an indexed text file — use map or search to find files"),
+        }
         let bytes = self.read_file(file)?;
-        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-        let old_n = old.replace("\r\n", "\n");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Match `old` with the file's own line endings, so offsets are byte
+        // offsets into the file.
+        let old_n = if text.contains("\r\n") && !old.contains('\r') { old.replace('\n', "\r\n") } else { old.to_string() };
         let hits: Vec<usize> = text.match_indices(old_n.as_str()).map(|(i, _)| i).collect();
         let at = match hits.as_slice() {
             [one] => *one,
@@ -446,15 +582,29 @@ impl Mask {
     pub fn changes(&mut self, base: Option<&str>, depth: u32) -> Result<Changes> {
         self.sync()?;
         let explicit = base.map(str::trim).filter(|b| !b.is_empty());
-        if explicit.map_or(false, |b| b.starts_with('-')) {
-            bail!("base must be a git ref");
+        if explicit.map_or(false, |b| b.starts_with('-') || b.contains(':') || b.contains("..") || b.chars().any(char::is_whitespace)) {
+            bail!("base must be a single git commit-ish such as HEAD~1 or a branch name");
         }
         let diff = |rev: Option<&str>| {
             let mut cmd = std::process::Command::new("git");
-            cmd.current_dir(&self.root).args(["diff", "-U0", "--no-color", "--no-ext-diff"]);
+            // Repository config is not trusted: no hooks, fsmonitor, external
+            // diff, textconv or pager, and no system/global config.
+            cmd.current_dir(&self.root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args([
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "diff.external=",
+                    "-c", "core.pager=cat",
+                    "--no-pager",
+                    "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+                ]);
             if let Some(r) = rev {
                 cmd.arg(r);
             }
+            cmd.arg("--");
             cmd.output()
         };
         // Default base is HEAD (staged + unstaged changes); a repository with
@@ -914,6 +1064,7 @@ impl Mask {
                 }
             }
             let mut bytes = self.read_file(&file)?;
+            let original = bytes.clone();
             for tid in &touched_ids {
                 let n = self.node(tid)?.clone();
                 if n.file == file {
@@ -927,15 +1078,16 @@ impl Mask {
                 bytes.splice(s..e, new.bytes());
             }
             check_syntax(&file, &bytes)?;
-            new_contents.push((file, bytes));
+            new_contents.push((file, original, bytes));
         }
-        let files: Vec<String> = new_contents.iter().map(|(f, _)| f.clone()).collect();
-        self.begin_undo(&files)?;
-        for (file, bytes) in &new_contents {
-            self.write_atomic(file, bytes)?;
+        let files: Vec<String> = new_contents.iter().map(|(f, _, _)| f.clone()).collect();
+        let changes = new_contents
+            .into_iter()
+            .map(|(file, before, after)| crate::txn::Change { file, before: Some(before), after: Some(after) })
+            .collect();
+        if self.apply(&format!("edit {}", touched_ids.join(", ")), changes)? {
+            return Ok(self.dry_receipt(&format!("{} edits in {} files", edits.len(), files.len())));
         }
-        self.index.update(&self.root, &files, &[])?;
-        self.persist();
 
         let mut impact: Vec<ImpactHit> = Vec::new();
         let mut warnings = Vec::new();
@@ -1346,14 +1498,16 @@ impl Mask {
         let file = node.file.clone();
         let mut bytes = self.read_file(&file)?;
         self.verify_on_disk(&node, &bytes)?;
+        let original = bytes.clone();
+        let new_code = match_eol(&bytes, new_code);
 
         bytes.splice(start..end, new_code.bytes());
         check_syntax(&file, &bytes)?;
 
-        self.begin_undo(&[file.clone()])?;
-        self.write_atomic(&file, &bytes)?;
-        self.index.update(&self.root, &[file.clone()], &[])?;
-        self.persist();
+        let change = crate::txn::Change { file: file.clone(), before: Some(original), after: Some(bytes) };
+        if self.apply(&format!("replace {id}"), vec![change])? {
+            return Ok(self.dry_receipt(id));
+        }
 
         self.receipt_for(id, &node)
     }
@@ -1364,20 +1518,40 @@ impl Mask {
         self.sync()?;
         // Reject paths outside the repo, then normalize to the index id form
         // (`./src/a.py` → `src/a.py`).
-        self.abs_path(file)?;
+        crate::txn::check_writable(&self.root, file)?;
         let normalized = file.trim().trim_start_matches("./").to_string();
         let file = normalized.as_str();
         let existing = self.read_file(file).ok();
+        if existing.is_some() {
+            // An existing file must be one the index knows and can edit.
+            let file_node = self.node(file).map_err(|_| anyhow!("`{file}` is not an indexed file — add_symbol only writes files the mask indexes"))?.clone();
+            if file_node.lang == crate::lang::OPAQUE_LANG {
+                bail!("`{file}` is binary or too large to load — it can't be edited through the mask");
+            }
+        }
         let mut bytes = existing.clone().unwrap_or_default();
 
-        let insert_at = if let Some(target) = anchor.strip_prefix("after:") {
-            let n = self.node(target)?;
-            if n.file != file {
-                bail!("anchor `{target}` lives in `{}`, not `{file}`", n.file);
+        let insert_at = match anchor.trim() {
+            "" | "end" => bytes.len(),
+            a => {
+                let Some(target) = a.strip_prefix("after:") else {
+                    bail!("anchor must be `end` or `after:<symbol id>`, not `{a}`");
+                };
+                let target = self.resolve(target)?;
+                let n = self.node(&target)?.clone();
+                if n.file != file {
+                    bail!("anchor `{target}` lives in `{}`, not `{file}`", n.file);
+                }
+                let top_level = !target.split_once('#').map_or(false, |(_, path)| path.contains('/'));
+                if !top_level || n.kind.is_skeleton() {
+                    bail!("anchor `{target}` is not a top-level symbol — add_symbol inserts top-level code; use edit to add a member inside a class");
+                }
+                self.verify_on_disk(&n, &bytes)?;
+                if n.span.end_byte > bytes.len() {
+                    bail!("index out of sync with `{file}` — run refresh and retry; nothing was written");
+                }
+                n.span.end_byte
             }
-            n.span.end_byte
-        } else {
-            bytes.len() // "end"
         };
 
         let mut insert = String::new();
@@ -1386,14 +1560,15 @@ impl Mask {
         }
         insert.push_str(code.trim_end());
         insert.push('\n');
+        let insert = match_eol(&bytes, &insert);
 
         bytes.splice(insert_at..insert_at, insert.bytes());
         check_syntax(file, &bytes)?;
 
-        self.begin_undo_raw(vec![(file.to_string(), existing)])?;
-        self.write_atomic(file, &bytes)?;
-        self.index.update(&self.root, &[file.to_string()], &[])?;
-        self.persist();
+        let change = crate::txn::Change { file: file.to_string(), before: existing, after: Some(bytes) };
+        if self.apply(&format!("add to {file}"), vec![change])? {
+            return Ok(self.dry_receipt(file));
+        }
 
         // Report the node(s) that materialized in the inserted region.
         let new_ids: Vec<String> = self
@@ -1447,13 +1622,17 @@ impl Mask {
         if bytes.get(end) == Some(&b'\n') {
             end += 1;
         }
+        let original = bytes.clone();
+        if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+            end += 2;
+        }
         bytes.splice(start..end, std::iter::empty());
         check_syntax(&file, &bytes)?;
 
-        self.begin_undo(&[file.clone()])?;
-        self.write_atomic(&file, &bytes)?;
-        self.index.update(&self.root, &[file.clone()], &[])?;
-        self.persist();
+        let change = crate::txn::Change { file: file.clone(), before: Some(original), after: Some(bytes) };
+        if self.apply(&format!("delete {id}"), vec![change])? {
+            return Ok(self.dry_receipt(id));
+        }
 
         let mut warnings = Vec::new();
         if !impact.is_empty() {
@@ -1543,23 +1722,30 @@ impl Mask {
             }
         }
 
-        let mut new_contents: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut changes: Vec<crate::txn::Change> = Vec::new();
         for (file, mut offs) in by_file {
             let mut bytes = self.read_file(&file)?;
+            let original = bytes.clone();
             offs.sort_unstable_by(|a, b| b.cmp(a));
             for off in offs {
                 bytes.splice(off..off + old_name.len(), new_name.bytes());
             }
             check_syntax(&file, &bytes)?;
-            new_contents.push((file, bytes));
+            changes.push(crate::txn::Change { file, before: Some(original), after: Some(bytes) });
         }
 
-        self.begin_undo(&files)?;
-        for (file, bytes) in &new_contents {
-            self.write_atomic(file, bytes)?;
+        if self.apply(&format!("rename {id} to {new_name}"), changes)? {
+            return Ok(RenameReceipt {
+                remaining: Vec::new(),
+                remaining_total: 0,
+                ok: true,
+                new_id: None,
+                rewritten_sites: sites.len(),
+                sites: site_lines,
+                files_changed: files,
+                warnings: vec!["dry run — nothing was written".into()],
+            });
         }
-        self.index.update(&self.root, &files, &[])?;
-        self.persist();
 
         let new_id = self
             .index
@@ -1584,34 +1770,71 @@ impl Mask {
         })
     }
 
-    /// Restore every file touched by the last transaction, then re-sync.
+    /// Reverts the last `steps` transactions, newest first, each as a new
+    /// transaction (so it can itself be seen in `history`). A transaction is
+    /// reverted only if every file it touched still holds what it left;
+    /// otherwise undo stops there, so a later change is never lost.
     pub fn undo(&mut self) -> Result<Vec<String>> {
-        if self.undo.is_empty() {
-            bail!("nothing to undo");
+        self.undo_steps(1)
+    }
+
+    pub fn undo_steps(&mut self, steps: usize) -> Result<Vec<String>> {
+        self.sync()?;
+        if self.read_only {
+            bail!("this server is read-only — write tools are disabled");
         }
-        // Refuse if any file changed after the transaction, since restoring
-        // would discard that change.
-        for (file, after) in &self.undo_after {
-            let now = self.abs_path(file).ok().and_then(|p| fs::read(p).ok());
-            if now.map(|b| crate::hashing::hash_bytes(&b)) != *after {
-                bail!(
-                    "`{file}` changed after the last edit — undo refused so that change isn't lost; \
-                     edit it back by hand instead"
-                );
-            }
+        self.recover_once()?;
+        self.journal.ensure();
+        if !self.journal.enabled() {
+            bail!("undo needs the journal: {}", self.journal.disabled.clone().unwrap_or_default());
         }
-        let entries = std::mem::take(&mut self.undo);
         let mut restored = Vec::new();
-        for (file, old) in entries {
-            match old {
-                Some(bytes) => {
-                    self.write_atomic(&file, &bytes)?;
+        for _ in 0..steps.max(1) {
+            // This session's own transactions first; only when it has made
+            // none (after a restart, say) the newest transaction of any
+            // session. Either way the files must still hold what it wrote.
+            let session = self.journal.session().to_string();
+            let undoable: Vec<_> = self
+                .journal
+                .entries()
+                .into_iter()
+                .rev()
+                .filter(|e| e.state == "done" && !e.label.starts_with("undo"))
+                .collect();
+            let own = undoable.iter().find(|e| e.session == session).cloned();
+            let made_here = self.journal.entries().iter().any(|e| e.session == session && !e.label.starts_with("undo"));
+            let Some(entry) = (if made_here { own } else { undoable.first().cloned() })
+            else {
+                if restored.is_empty() {
+                    bail!("nothing to undo");
                 }
-                None => {
-                    let _ = fs::remove_file(self.abs_path(&file)?);
+                break;
+            };
+            let mut changes = Vec::new();
+            for (i, f) in entry.files.iter().enumerate() {
+                let now = self.abs_path(&f.file).ok().and_then(|p| fs::read(p).ok());
+                let now_hash = now.as_ref().map(|b| hex(&crate::hashing::hash_bytes(b)));
+                if now_hash != f.after {
+                    bail!(
+                        "`{}` changed after transaction #{} ({}) — undo stopped so that change isn't lost{}",
+                        f.file,
+                        entry.seq,
+                        entry.label,
+                        if restored.is_empty() { String::new() } else { format!("; already undone: {}", restored.join(", ")) }
+                    );
                 }
+                let before = self.journal.blob(&entry, i, false);
+                if f.before.is_some() && before.is_none() {
+                    bail!("the journal has lost the previous content of `{}` — cannot undo #{}", f.file, entry.seq);
+                }
+                changes.push(crate::txn::Change { file: f.file.clone(), before: now, after: before });
             }
-            restored.push(file);
+            if self.read_only {
+                bail!("this server is read-only — write tools are disabled");
+            }
+            crate::txn::commit(&self.journal, &format!("undo #{} ({})", entry.seq, entry.label), &changes)?;
+            self.journal.set_state(entry.seq, "undone")?;
+            restored.extend(entry.files.iter().map(|f| f.file.clone()));
         }
         self.sync()?;
         self.persist();
@@ -1750,39 +1973,10 @@ impl Mask {
     }
 
     /// The absolute path for a repo-relative path — refusing anything that
-    /// could land outside the repo: absolute paths, `..` components, and
-    /// symlinks (of the file or any parent) that resolve outside the root.
-    /// Every read and write of the mask goes through here.
+    /// could land outside the repo (see `txn::safe_path`). Every read of the
+    /// mask goes through here; writes go through `txn::commit`.
     fn abs_path(&self, rel: &str) -> Result<PathBuf> {
-        let rel = rel.trim().trim_start_matches("./");
-        let p = Path::new(rel);
-        if rel.is_empty()
-            || rel.contains('\0')
-            || rel.contains('\\')
-            || p.is_absolute()
-            || p.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            bail!("`{rel}` is not a path inside the repo — use a repo-relative path like src/app.py");
-        }
-        let joined = self.root.join(p);
-        let root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
-        // The deepest part that exists must resolve inside the root.
-        let mut probe = joined.clone();
-        while !probe.exists() {
-            match probe.parent() {
-                Some(parent) => probe = parent.to_path_buf(),
-                None => break,
-            }
-        }
-        let real = probe.canonicalize().unwrap_or_else(|_| probe.clone());
-        if !real.starts_with(&root) {
-            bail!("`{rel}` resolves outside the repo (symlink?) — refusing");
-        }
-        // An existing file that is a symlink is written through to its target.
-        if probe == joined {
-            return Ok(real);
-        }
-        Ok(joined)
+        crate::txn::safe_path(&self.root, rel)
     }
 
     /// Checks that the node's byte range in `bytes` (the file as read from
@@ -1808,41 +2002,6 @@ impl Mask {
 
     fn read_file(&self, rel: &str) -> Result<Vec<u8>> {
         fs::read(self.abs_path(rel)?).map_err(|e| anyhow!("cannot read `{rel}`: {e}"))
-    }
-
-    /// Snapshot files for undo (existing content or None).
-    fn begin_undo(&mut self, files: &[String]) -> Result<()> {
-        let entries = files
-            .iter()
-            .map(|f| (f.clone(), self.abs_path(f).ok().and_then(|p| fs::read(p).ok())))
-            .collect();
-        self.begin_undo_raw(entries)
-    }
-
-    fn begin_undo_raw(&mut self, entries: Vec<(String, Option<Vec<u8>>)>) -> Result<()> {
-        self.undo = entries;
-        Ok(())
-    }
-
-    /// Write via a temp file and rename, so the file is never half-written.
-    /// Keeps the original's permissions; a symlink is written through to its
-    /// target (resolved by `abs_path`).
-    fn write_atomic(&self, rel: &str, bytes: &[u8]) -> Result<()> {
-        let path = self.abs_path(rel)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let tmp = path.with_file_name(format!(".{name}.{}.codeline-tmp", std::process::id()));
-        fs::write(&tmp, bytes)?;
-        if let Ok(meta) = fs::metadata(&path) {
-            let _ = fs::set_permissions(&tmp, meta.permissions());
-        }
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        Ok(())
     }
 
     /// Build the post-edit receipt for `id` (which may have changed identity if
@@ -1965,7 +2124,8 @@ impl Mask {
 /// otherwise.
 fn match_line_endings(body: &str, old: &str, new: &str) -> (String, String) {
     if body.contains(old) {
-        return (old.to_string(), new.to_string());
+        let new = if body.contains("\r\n") && !new.contains('\r') { new.replace('\n', "\r\n") } else { new.to_string() };
+        return (old.to_string(), new);
     }
     let (mut o, mut n) = (old.to_string(), new.to_string());
     if body.contains("\r\n") && !o.contains('\r') {
@@ -2267,4 +2427,14 @@ fn call_text(bytes: &[u8], at: usize) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` with its line endings converted to CRLF when the file uses CRLF.
+fn match_eol(file_bytes: &[u8], text: &str) -> String {
+    let crlf = file_bytes.windows(2).any(|w| w == b"\r\n");
+    if crlf && !text.contains('\r') {
+        text.replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
 }

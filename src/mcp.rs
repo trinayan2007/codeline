@@ -2,8 +2,13 @@
 //!
 //! Transports, sharing one dispatch:
 //!   * stdio: newline-delimited JSON-RPC.
-//!   * streamable HTTP: a single POST endpoint on 127.0.0.1 returning
-//!     `application/json`, with required bearer-token auth.
+//!   * streamable HTTP: a single POST endpoint, `/mcp` on 127.0.0.1,
+//!     returning `application/json`, with required bearer-token auth. Any
+//!     Origin header that is present must be local; batches are capped at
+//!     `MAX_BATCH` calls.
+//!
+//! With `--read-only`, the write tools are left out of `tools/list` and
+//! refused by `tools/call`.
 //!
 //! Protocol notes:
 //!   * stdout carries only protocol messages; all logging goes to stderr.
@@ -39,14 +44,18 @@ fn handle_message(mask: &mut Mask, msg: &Value) -> Option<Value> {
             }))
         }
         "ping" => ok(&id, json!({})),
-        "tools/list" => ok(&id, json!({ "tools": tool_definitions() })),
+        "tools/list" => ok(&id, json!({ "tools": tool_definitions(mask.is_read_only()) })),
         "resources/list" => ok(&id, json!({ "resources": [] })),
         "prompts/list" => ok(&id, json!({ "prompts": [] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let started = std::time::Instant::now();
-            let result = crate::text::call_tool_text(mask, name, &args);
+            let result = if mask.is_read_only() && WRITE_TOOLS.contains(&name) {
+                Err(anyhow::anyhow!("`{name}` is not available: the server is read-only"))
+            } else {
+                crate::text::call_tool_text(mask, name, &args)
+            };
             let (text, is_error) = match result {
                 Ok(text) => (text, false),
                 Err(e) => (format!("error: {e}"), true),
@@ -92,20 +101,31 @@ fn code_file_bytes(mask: &Mask, args: &Value) -> Option<usize> {
     Some(files.iter().filter_map(|f| mask.index.graph.node(f)).map(|f| f.span.end_byte).sum())
 }
 
-fn open_mask(root: &Path) -> Result<Mask> {
-    let mask = Mask::open(root)?;
+/// Tools that change files. Hidden from `tools/list` and refused by
+/// `tools/call` when the mask is read-only.
+pub const WRITE_TOOLS: &[&str] = &["edit", "replace_body", "add_symbol", "delete_symbol", "rename", "undo"];
+
+/// Largest JSON-RPC batch accepted, in calls.
+pub const MAX_BATCH: usize = 50;
+
+fn open_mask(root: &Path, read_only: bool) -> Result<Mask> {
+    let mut mask = Mask::open(root)?;
+    if read_only {
+        mask.set_read_only(true);
+    }
     eprintln!(
-        "codeline: mask over {} — {} symbols, {} edges",
+        "codeline: mask over {} — {} symbols, {} edges{}",
         mask.root().display(),
         mask.index.graph.node_count(),
-        mask.index.graph.edge_count()
+        mask.index.graph.edge_count(),
+        if read_only { " (read-only)" } else { "" }
     );
     Ok(mask)
 }
 
 /// Serves MCP over stdio, one JSON-RPC message per line.
-pub fn serve(root: &Path) -> Result<()> {
-    let mut mask = open_mask(root)?;
+pub fn serve(root: &Path, read_only: bool) -> Result<()> {
+    let mut mask = open_mask(root, read_only)?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -129,30 +149,37 @@ pub fn serve(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Serves MCP over streamable HTTP on 127.0.0.1:`port`: POST only, JSON in,
-/// JSON out.
+/// Serves MCP over streamable HTTP on 127.0.0.1:`port`, path `/mcp`: POST
+/// only, JSON in, JSON out.
 ///
-/// A bearer token is always required because the tools can edit files.
-/// If `token` is `None` or blank, a random one is generated and printed to
-/// stderr.
-pub fn serve_http(root: &Path, port: u16, token: Option<String>) -> Result<()> {
-    let mut mask = open_mask(root)?;
-    let token = token.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
-        let t = netguard::random_token();
-        eprintln!("codeline: no --token given; generated one for this run:\n  {t}");
-        t
-    });
+/// `token` is required on every request as `Authorization: Bearer <token>`;
+/// the caller resolves it (see `netguard::resolve_token`). It is never
+/// printed here.
+pub fn serve_http(root: &Path, port: u16, token: &str, read_only: bool) -> Result<()> {
+    netguard::check_token(token)?;
+    let mut mask = open_mask(root, read_only)?;
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .map_err(|e| anyhow::anyhow!("cannot bind 127.0.0.1:{port}: {e}"))?;
     eprintln!("codeline: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`)");
 
     for mut request in server.incoming_requests() {
-        if request.method() != &tiny_http::Method::Post {
-            respond(request, 405, r#"{"error":"POST only"}"#, &[]);
+        let path = request.url().split('?').next().unwrap_or("");
+        if path != "/mcp" {
+            respond(request, 404, r#"{"error":"not found; the endpoint is /mcp"}"#, &[]);
             continue;
         }
-        if !netguard::bearer_ok(&request, &token) {
-            respond(request, 401, r#"{"error":"unauthorized"}"#, &[]);
+        // The MCP spec asks servers to validate Origin (DNS rebinding).
+        // Remote clients usually send none.
+        if !netguard::origin_absent_or_local(&request) {
+            respond(request, 403, r#"{"error":"forbidden Origin"}"#, &[]);
+            continue;
+        }
+        if request.method() != &tiny_http::Method::Post {
+            respond(request, 405, r#"{"error":"POST only"}"#, &[header("Allow", "POST")]);
+            continue;
+        }
+        if !netguard::bearer_ok(&request, token) {
+            respond(request, 401, r#"{"error":"unauthorized"}"#, &[header("WWW-Authenticate", "Bearer")]);
             continue;
         }
         if !netguard::is_json(&request) {
@@ -163,25 +190,40 @@ pub fn serve_http(root: &Path, port: u16, token: Option<String>) -> Result<()> {
             respond(request, 413, r#"{"error":"body unreadable or too large"}"#, &[]);
             continue;
         };
-        let reply = match serde_json::from_str::<Value>(&body) {
+        // One MCP session per client: the server issues an id on
+        // `initialize` and the client echoes it; undo is scoped to it.
+        let parsed = serde_json::from_str::<Value>(&body);
+        let is_init = parsed.as_ref().map_or(false, |m| m["method"] == "initialize");
+        let session = netguard::header_value(&request, "mcp-session-id")
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or_else(|| if is_init { netguard::random_token() } else { "http".into() });
+        mask.set_session(&session);
+        let reply = match parsed {
             Ok(msg) => dispatch(&mut mask, &msg),
             Err(e) => Some(err(&Value::Null, -32700, &format!("parse error: {e}"))),
         };
+        let sid = header("Mcp-Session-Id", &session);
         match reply {
-            Some(reply) => respond(request, 200, &reply.to_string(), &[]),
-            None => respond(request, 202, "", &[]), // notifications only
+            Some(reply) => respond(request, 200, &reply.to_string(), &[sid]),
+            None => respond(request, 202, "", &[sid]), // notifications only
         }
     }
     Ok(())
 }
 
 /// Handles one JSON-RPC payload: a single message or a batch array. Returns
-/// `None` when nothing needs a reply (notifications only).
-fn dispatch(mask: &mut Mask, msg: &Value) -> Option<Value> {
+/// `None` when nothing needs a reply (notifications only). A batch of more
+/// than `MAX_BATCH` calls is refused whole.
+pub fn dispatch(mask: &mut Mask, msg: &Value) -> Option<Value> {
     match msg {
         Value::Array(batch) if batch.is_empty() => {
             Some(err(&Value::Null, -32600, "invalid request: empty batch"))
         }
+        Value::Array(batch) if batch.len() > MAX_BATCH => Some(err(
+            &Value::Null,
+            -32600,
+            &format!("invalid request: batch of {} calls; at most {MAX_BATCH} are accepted", batch.len()),
+        )),
         Value::Array(batch) => {
             let replies: Vec<Value> = batch.iter().filter_map(|m| handle_message(mask, m)).collect();
             if replies.is_empty() { None } else { Some(Value::Array(replies)) }
@@ -217,11 +259,29 @@ fn err(id: &Value, code: i64, message: &str) -> Value {
 // Tool definitions
 // ---------------------------------------------------------------------------
 
-fn tool_definitions() -> Value {
+/// The `tools/list` result. When `read_only`, the write tools
+/// (`WRITE_TOOLS`) are left out.
+pub fn tool_definitions(read_only: bool) -> Value {
+    let all = all_tool_definitions();
+    if !read_only {
+        return all;
+    }
+    let kept: Vec<Value> = all
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| !t["name"].as_str().map_or(false, |n| WRITE_TOOLS.contains(&n)))
+        .cloned()
+        .collect();
+    Value::Array(kept)
+}
+
+fn all_tool_definitions() -> Value {
     // Descriptions are kept short because clients send them with every
     // request. Arguments that name a node accept an exact id or a plain or
     // qualified name (`login`, `AuthService.login`).
     let sym = json!({ "type": "string", "description": "id or name, e.g. Class.method" });
+    let dry = json!({ "type": "boolean", "description": "true: write nothing, return the diff" });
     json!([
         { "name": "grep", "description": "Regex search inside code and text files. Each hit: owning node id, line, text — edit it directly.",
           "inputSchema": { "type": "object", "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["pattern"] } },
@@ -238,20 +298,22 @@ fn tool_definitions() -> Value {
         { "name": "impact", "description": "Everything that transitively calls or dispatches to a symbol, with hops; says whether the answer is complete. within: path prefix.",
           "inputSchema": { "type": "object", "properties": { "symbol": sym, "depth": { "type": "integer" }, "within": { "type": "string" } }, "required": ["symbol"] } },
         { "name": "edit", "description": "Replace exact text `old` (occurs once) with `new`, located by `symbol` or by `file`; or edits:[{symbol|file,old,new}] to change several places/files atomically. Syntax-checked and written — no need to re-read or compile.",
-          "inputSchema": { "type": "object", "properties": { "symbol": sym, "file": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" }, "edits": { "type": "array" } } } },
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "file": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" }, "edits": { "type": "array" }, "dry_run": dry } } },
         { "name": "changes", "description": "Uncommitted (or since `base` ref) changes as changed symbols, flagged when a signature changed, plus every caller to re-check.",
           "inputSchema": { "type": "object", "properties": { "base": { "type": "string" }, "depth": { "type": "integer" } } } },
         { "name": "path", "description": "Shortest certain call chain from one symbol to another.",
           "inputSchema": { "type": "object", "properties": { "from": sym, "to": sym }, "required": ["from", "to"] } },
         { "name": "replace_body", "description": "Replace a node's whole source (as read returned it). expected_hash from read.",
-          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_code": { "type": "string" }, "expected_hash": { "type": "string" } }, "required": ["symbol", "new_code", "expected_hash"] } },
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_code": { "type": "string" }, "expected_hash": { "type": "string" }, "dry_run": dry }, "required": ["symbol", "new_code", "expected_hash"] } },
         { "name": "add_symbol", "description": "Insert top-level code into a file. anchor: 'end' or 'after:<id>'.",
-          "inputSchema": { "type": "object", "properties": { "file": { "type": "string" }, "code": { "type": "string" }, "anchor": { "type": "string" } }, "required": ["file", "code"] } },
+          "inputSchema": { "type": "object", "properties": { "file": { "type": "string" }, "code": { "type": "string" }, "anchor": { "type": "string" }, "dry_run": dry }, "required": ["file", "code"] } },
         { "name": "delete_symbol", "description": "Delete a node (with its decorators/docs). expected_hash from read.",
-          "inputSchema": { "type": "object", "properties": { "symbol": sym, "expected_hash": { "type": "string" } }, "required": ["symbol", "expected_hash"] } },
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "expected_hash": { "type": "string" }, "dry_run": dry }, "required": ["symbol", "expected_hash"] } },
         { "name": "rename", "description": "Rename a symbol plus every call site and import, all files, atomically; verifies no old name remains — no need to search again.",
-          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_name": { "type": "string" } }, "required": ["symbol", "new_name"] } },
-        { "name": "undo", "description": "Revert the last edit.", "inputSchema": { "type": "object", "properties": {} } },
+          "inputSchema": { "type": "object", "properties": { "symbol": sym, "new_name": { "type": "string" }, "dry_run": dry }, "required": ["symbol", "new_name"] } },
+        { "name": "undo", "description": "Revert the last edit, or the last `steps` edits.",
+          "inputSchema": { "type": "object", "properties": { "steps": { "type": "integer", "description": "default 1" } } } },
+        { "name": "history", "description": "Recent edit transactions, newest first.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "refresh", "description": "Re-sync with disk (automatic on every call).", "inputSchema": { "type": "object", "properties": {} } }
     ])
 }
@@ -264,6 +326,9 @@ fn tool_definitions() -> Value {
 /// Used by the web dashboard; MCP `tools/call` goes through
 /// `text::call_tool_text` instead.
 pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
+    if mask.is_read_only() && WRITE_TOOLS.contains(&name) {
+        anyhow::bail!("`{name}` is not available: the server is read-only");
+    }
     let s = |k: &str| -> Result<String> {
         args.get(k)
             .and_then(Value::as_str)
@@ -330,7 +395,8 @@ pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
             Ok(serde_json::to_string_pretty(&receipt)?)
         }
         "undo" => {
-            let restored = mask.undo()?;
+            let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let restored = mask.undo_steps(steps)?;
             Ok(serde_json::to_string_pretty(&json!({ "restored_files": restored }))?)
         }
         "refresh" => {

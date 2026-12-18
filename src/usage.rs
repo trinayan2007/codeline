@@ -4,8 +4,9 @@
 //!   tool, bytes returned, duration, success, and for code-reading calls the
 //!   total size of the files the returned code belongs to. `codeline stats`
 //!   summarizes the log, estimating tokens as bytes / 4.
-//! * `codeline init` writes the `codeline` server into `.mcp.json`, and
-//!   optionally a CLAUDE.md section and a `.gitignore` entry.
+//! * `codeline init` writes the `codeline` server into `.mcp.json` and (by
+//!   default) a `.codeline/` entry in `.gitignore`, and optionally a
+//!   CLAUDE.md section.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -27,7 +28,14 @@ pub fn log(root: &Path, tool: &str, returned_bytes: usize, millis: u128, ok: boo
         "ok": ok,
         "file_bytes": whole_file_bytes,
     });
+    // Never write through a symlinked .codeline or log file.
+    if !crate::pipeline::Index::state_dir_usable(root) {
+        return;
+    }
     let path = root.join(LOG);
+    if fs::symlink_metadata(&path).map_or(false, |m| !m.file_type().is_file()) {
+        return;
+    }
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }

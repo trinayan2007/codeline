@@ -1,8 +1,9 @@
 //! Request checks shared by the two HTTP servers (dashboard and MCP).
 //!
-//! Both servers can edit files. The dashboard accepts only requests whose
-//! Host and Origin are local (against DNS rebinding and cross-site POSTs);
-//! MCP over HTTP requires a bearer token.
+//! Both servers can edit files, so both require a secret token. The
+//! dashboard also accepts only its own Origin and a local Host (against DNS
+//! rebinding and cross-site requests); MCP over HTTP rejects any Origin that
+//! is present and not local.
 
 use std::io::Read;
 
@@ -28,18 +29,83 @@ pub fn is_local_host(host: &str) -> bool {
     matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
+/// True if `origin` is an `http://` or `https://` origin on a local host.
+/// `null` and other schemes are not local.
+pub fn is_local_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    let rest = match o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.contains('@') && is_local_host(authority)
+}
+
+/// True if the Origin header is absent or local.
+pub fn origin_absent_or_local(req: &tiny_http::Request) -> bool {
+    header_value(req, "origin").map_or(true, |o| is_local_origin(&o))
+}
+
 /// True if the Host header is local and the Origin header, when present,
 /// is an http(s) URL on a local host.
 pub fn is_local_request(req: &tiny_http::Request) -> bool {
     let host_ok = header_value(req, "host").map_or(false, |h| is_local_host(&h));
-    let origin_ok = match header_value(req, "origin") {
-        None => true,
-        Some(o) => {
-            let rest = o.trim().trim_start_matches("http://").trim_start_matches("https://");
-            o.starts_with("http") && is_local_host(rest.split('/').next().unwrap_or(""))
-        }
+    host_ok && origin_absent_or_local(req)
+}
+
+/// Shortest token either server accepts.
+pub const MIN_TOKEN_LEN: usize = 16;
+
+/// Refuses tokens that are too short or contain whitespace or control
+/// characters (which cannot be sent reliably in a header).
+pub fn check_token(token: &str) -> anyhow::Result<()> {
+    if token.chars().count() < MIN_TOKEN_LEN {
+        anyhow::bail!("the token must be at least {MIN_TOKEN_LEN} characters long");
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("the token must not contain whitespace or control characters");
+    }
+    Ok(())
+}
+
+/// Where the MCP-over-HTTP token came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSource {
+    File,
+    Env,
+    Flag,
+    Generated,
+}
+
+/// Picks the HTTP bearer token: `--token-file`, then the `CODELINE_TOKEN`
+/// environment value (`env`), then `--token`, else a random one. A file or
+/// environment value is trimmed of surrounding whitespace. Every supplied
+/// token is checked with `check_token`. Errors never contain the token.
+pub fn resolve_token(
+    flag: Option<&str>,
+    file: Option<&std::path::Path>,
+    env: Option<&str>,
+) -> anyhow::Result<(String, TokenSource)> {
+    let (token, source) = if let Some(path) = file {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read token file {}: {e}", path.display()))?;
+        (text.trim().to_string(), TokenSource::File)
+    } else if let Some(v) = env.filter(|v| !v.trim().is_empty()) {
+        (v.trim().to_string(), TokenSource::Env)
+    } else if let Some(v) = flag {
+        (v.to_string(), TokenSource::Flag)
+    } else {
+        return Ok((random_token(), TokenSource::Generated));
     };
-    host_ok && origin_ok
+    check_token(&token).map_err(|e| {
+        let from = match source {
+            TokenSource::File => "token file",
+            TokenSource::Env => "CODELINE_TOKEN",
+            _ => "--token",
+        };
+        anyhow::anyhow!("{from}: {e}")
+    })?;
+    Ok((token, source))
 }
 
 /// True if Content-Type is `application/json`. Requiring it means a
@@ -95,6 +161,16 @@ mod tests {
         }
         for h in ["evil.com", "evil.com:8080", "127.0.0.1.evil.com", "localhost.evil.com:80"] {
             assert!(!is_local_host(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn local_origins() {
+        for o in ["http://localhost:3000", "https://127.0.0.1", "http://[::1]:8080", "HTTP://LOCALHOST"] {
+            assert!(is_local_origin(o), "{o}");
+        }
+        for o in ["null", "http://evil.com", "http://localhost.evil.com", "file://", "http://localhost@evil.com", "ws://localhost"] {
+            assert!(!is_local_origin(o), "{o}");
         }
     }
 

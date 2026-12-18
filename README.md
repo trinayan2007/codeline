@@ -92,23 +92,40 @@ cargo build --release          # binary: target/release/codeline
 **2a. Connect a chat assistant** (ChatGPT and other remote MCP clients)
 
 ```bash
-codeline serve /path/to/repo --http 7461     # prints a bearer token if --token is not given
+export CODELINE_TOKEN="$(openssl rand -hex 24)"   # or --token-file <path>
+codeline serve /path/to/repo --http 7461          # http://127.0.0.1:7461/mcp
 ```
 
-Put an HTTPS tunnel in front of it, then add the tunnel URL as a custom MCP
-connector in your assistant. Every request must send `Authorization: Bearer <token>`.
+Put an HTTPS tunnel in front of it, then add the tunnel URL (ending in `/mcp`)
+as a custom MCP connector in your assistant. Every request must send
+`Authorization: Bearer <token>`.
+
+- The token comes from `--token-file`, then `CODELINE_TOKEN`; with neither, one
+  is generated and printed once at startup. It must be at least 16 characters.
+  `--token <value>` still works but is visible in the process list.
+- Only `POST /mcp` is served. A request with an `Origin` header that is not
+  local is refused; clients that send no `Origin` are fine. A JSON-RPC batch
+  may hold at most 50 calls.
+- `--read-only` removes the change tools (`edit`, `replace_body`,
+  `add_symbol`, `delete_symbol`, `rename`, `undo`) from the tool list and
+  refuses them.
 
 **2b. Or connect a local agent** (Claude Code, Cursor)
 
 ```bash
 cd /path/to/repo
-/path/to/codeline init .                     # writes .mcp.json
+/path/to/codeline init .                     # writes .mcp.json, adds .codeline/ to .gitignore
 ```
+
+`--no-gitignore` leaves `.gitignore` alone.
 
 **3. Ask it to work.** For example: *"Find what breaks if `get_ip` requires its
 argument, then fix every caller."*
 
 The index is cached in `.codeline/` inside the repository; deleting it is safe.
+The cache is checked on load: if it names a path the walker would not list, the
+index is rebuilt, and a `.codeline` that is a symlink is ignored (the index is
+then kept in memory only).
 Requirements: a stable Rust toolchain, and `git` on `PATH` for `changes`.
 
 ## Tools
@@ -122,9 +139,13 @@ Every argument that names code accepts an id or a name such as `Class.method`.
 | `map` | directory tree with top-level symbols | `add_symbol` | insert code at the end of a file or after a node |
 | `outline` | one file's symbols and regions with line ranges | `delete_symbol` | delete a node with its decorators and doc comments |
 | `read` | source and hash of one or more symbols | `rename` | rename a symbol, its call sites and imports |
-| `context` | callers, callees, members, imports, inheritance | `undo` | revert the last edit |
+| `context` | callers, callees, members, imports, inheritance | `undo` | revert the last edit, or the last `steps` edits; refuses if a file changed since |
 | `impact` | everything that transitively calls a symbol | `changes` | uncommitted changes as symbols, with every call site checked |
 | `path` | shortest call chain between two symbols | `refresh` | force a re-sync with disk |
+| | | `history` | recent edit transactions and the files each changed |
+
+Every change tool takes `dry_run: true` to return the diff without writing.
+With `--read-only`, the change tools are disabled.
 
 ## Measured results
 
@@ -177,7 +198,7 @@ codeline context <path> <id>                # neighbours of one node (JSON)
 codeline audit <path>                       # per language: calls linked vs refused, and why
 codeline audit <path> --sample 50           # print linked calls with their call expression
 codeline stats <path>                       # tokens returned through MCP vs reading the same files whole
-codeline serve-web <path> --port 8080       # web dashboard
+codeline serve-web <path> --port 8080       # web dashboard (open the URL it prints)
 ```
 
 </details>
@@ -187,12 +208,20 @@ codeline serve-web <path> --port 8080       # web dashboard
 
 ```bash
 cd dashboard && npm install && npm run build
-codeline serve-web /path/to/repo
+codeline serve-web /path/to/repo            # add --read-only to disable edits
 ```
 
 A local web view of the file tree (with each file's symbols and loose code), a
 call graph, symbol details and blast radius, and edits made through the same
-guarded operations. It only accepts requests from localhost.
+guarded operations.
+
+It listens on 127.0.0.1 and prints a URL such as
+`http://localhost:8080/?token=...`; open that one. The token is new on every
+run. The page only loads with the token in the URL, and every API request
+must send it in the `X-Codeline-Token` header. Only the dashboard's own origin
+is accepted, so pages on other localhost ports (including a Vite dev server)
+cannot call the API. The dashboard can open the directory given on the
+command line and its subdirectories, nothing else.
 
 </details>
 

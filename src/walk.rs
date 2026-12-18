@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 
 
+/// Codeline's per-repo state directory; never walked.
+pub const STATE_DIR: &str = ".codeline";
+
 /// Files larger than this (bytes) are not read: they get a File node with no
 /// content.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
@@ -32,6 +35,9 @@ pub fn walk(root: &Path) -> Vec<Discovered> {
         .git_global(true)
         // Apply .gitignore even when the directory is not a git repository.
         .require_git(false)
+        // Never index Codeline's own state (snapshot, usage log), even if a
+        // repo's ignore rules would let hidden files through.
+        .filter_entry(|e| e.file_name() != STATE_DIR)
         .build();
 
     for entry in walker.flatten() {

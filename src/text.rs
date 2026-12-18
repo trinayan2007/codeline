@@ -24,6 +24,22 @@ fn last_name(id: &str) -> &str {
 
 /// Executes one mask tool by name and returns its result as compact text.
 pub fn call_tool_text(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
+    let dry = match args.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(anyhow!("`dry_run` must be true or false")),
+    } && matches!(name, "edit" | "replace_body" | "add_symbol" | "delete_symbol" | "rename");
+    mask.set_dry_run(dry);
+    let out = call_tool_inner(mask, name, args);
+    mask.set_dry_run(false);
+    let diff = mask.take_diff();
+    match (out, diff) {
+        (Ok(_), Some(d)) if dry => Ok(format!("dry run — nothing was written. The change would be:\n{d}")),
+        (out, _) => out,
+    }
+}
+
+fn call_tool_inner(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
     // A bare string or array stands for the tool's main argument:
     // `read ["a","b"]`, `outline "src/x.py"`.
     let wrapped;
@@ -279,7 +295,23 @@ pub fn call_tool_text(mask: &mut Mask, name: &str, args: &Value) -> Result<Strin
             let r = mask.rename(&s("symbol")?, &s("new_name")?)?;
             Ok(rename_receipt(&r))
         }
-        "undo" => Ok(format!("restored: {}", mask.undo()?.join(", "))),
+        "undo" => {
+            let steps = match args.get("steps") {
+                None | Some(Value::Null) => 1,
+                Some(v) => v.as_u64().filter(|n| (1..=50).contains(n)).ok_or_else(|| anyhow!("`steps` must be an integer from 1 to 50"))? as usize,
+            };
+            Ok(format!("restored: {}", mask.undo_steps(steps)?.join(", ")))
+        }
+        "history" => {
+            let h = mask.history(20);
+            if h.is_empty() {
+                return Ok("no edits recorded".into());
+            }
+            Ok(h.iter()
+                .map(|(seq, time, label, state, files)| format!("#{seq} {state} {label} — {} (t={time})", files.join(", ")))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
         "refresh" => {
             let (c, d) = mask.sync()?;
             Ok(format!("synced: {c} changed, {d} deleted"))

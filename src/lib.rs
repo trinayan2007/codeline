@@ -28,6 +28,7 @@ pub mod resolve;
 pub mod search;
 pub mod store;
 pub mod text;
+pub mod txn;
 pub mod types;
 pub mod usage;
 pub mod walk;
