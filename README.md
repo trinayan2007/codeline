@@ -211,9 +211,10 @@ cd dashboard && npm install && npm run build
 codeline serve-web /path/to/repo            # add --read-only to disable edits
 ```
 
-A local web view of the file tree (with each file's symbols and loose code), a
-call graph, symbol details and blast radius, and edits made through the same
-guarded operations.
+A local web view of what connects to what: a map of the files in a folder and
+the calls and imports between them, the exact calls behind any link, each
+symbol's callers, callees and impact, and edits made through the same guarded
+operations, with a receipt for every check.
 
 It listens on 127.0.0.1 and prints a URL such as
 `http://localhost:8080/?token=...`; open that one. The token is new on every

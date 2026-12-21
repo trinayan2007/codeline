@@ -1453,6 +1453,8 @@ impl Mask {
             push(&e.from, rel);
         }
         related.sort_by(|a, b| a.relation.cmp(&b.relation).then_with(|| a.id.cmp(&b.id)));
+        // Two call sites to the same symbol are two edges but one relation.
+        related.dedup_by(|a, b| a.id == b.id && a.relation == b.relation);
         Ok(ContextView {
             id: node.id.clone(),
             kind: format!("{:?}", node.kind),

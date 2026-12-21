@@ -399,6 +399,14 @@ pub fn call_tool(mask: &mut Mask, name: &str, args: &Value) -> Result<String> {
             let restored = mask.undo_steps(steps)?;
             Ok(serde_json::to_string_pretty(&json!({ "restored_files": restored }))?)
         }
+        "history" => {
+            let entries: Vec<Value> = mask
+                .history(20)
+                .into_iter()
+                .map(|(seq, time, label, state, files)| json!({ "seq": seq, "time": time, "label": label, "state": state, "files": files }))
+                .collect();
+            Ok(serde_json::to_string_pretty(&entries)?)
+        }
         "refresh" => {
             let (changed, deleted) = mask.sync()?;
             Ok(serde_json::to_string_pretty(&json!({

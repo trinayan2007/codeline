@@ -143,7 +143,7 @@ pub fn serve(root: &Path, port: u16, read_only: bool) -> Result<()> {
           let response_val = json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "open": mask_opt.is_some() }
+            "result": { "open": mask_opt.is_some(), "root": base.to_string_lossy() }
           });
           send_json(request, &response_val);
           continue;
@@ -522,6 +522,8 @@ fn get_mime_type(path: &Path) -> String {
     "gif" => "image/gif".to_string(),
     "svg" => "image/svg+xml; charset=utf-8".to_string(),
     "ico" => "image/x-icon".to_string(),
+    "woff2" => "font/woff2".to_string(),
+    "woff" => "font/woff".to_string(),
     _ => "application/octet-stream".to_string(),
   }
 }

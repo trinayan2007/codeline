@@ -1,647 +1,394 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { fileOf, rpc, tool, type ContextView, type EditReceipt, type HistoryEntry, type ImpactHit, type IndexState, type NodeView } from './api';
+import { buildMap, scopesOf, type FileLink, type LinkKind } from './model';
+import { MapView } from './components/MapView';
+import { FileList, FilePanel } from './components/MapPanels';
 import { SearchBar } from './components/SearchBar';
-import { FileTree } from './components/FileTree';
-import { GraphView } from './components/GraphView';
-import { CodeEditor } from './components/CodeEditor';
-import { ContextPanel } from './components/ContextPanel';
-import { BlastRadius } from './components/BlastRadius';
-import { TransactionLogs } from './components/TransactionLogs';
-import { TelemetryPanel } from './components/TelemetryPanel';
+import { HistoryList, ImpactList, ReceiptCard, SymbolCenter, SymbolOutline, type Outcome } from './components/SymbolView';
 
-interface RichSymbol {
+type Stage = 'checking' | 'start' | 'indexing' | 'ready';
+
+interface OpenSymbol {
   id: string;
-  name: string;
-  kind: string;
-  file: string;
-  parent?: string | null;
-  line?: number;
+  view: NodeView;
+  ctx: ContextView | null;
+  impact: ImpactHit[];
 }
 
-interface SkeletonNode {
-  id: string;
-  name: string;
-  kind: string;
-  lang: string;
-  signature: string;
-  parent?: string | null;
-}
-
-interface RichEdge {
-  from: string;
-  to: string;
-  kind: string;
-}
-
-interface NodeView {
-  id: string;
-  kind: string;
-  file: string;
-  lines: string;
-  content_hash: string;
-  body: string;
-}
-
-interface ContextView {
-  id: string;
-  kind: string;
-  file: string;
-  lines: string;
-  signature: string;
-  content_hash: string;
-  related: {
-    id: string;
-    relation: string;
-    signature: string;
-  }[];
-}
-
-interface ImpactHit {
-  id: string;
-  depth: number;
-}
-
-interface LogEntry {
-  id: string;
-  message: string;
-  timestamp: string;
-  type: 'info' | 'success' | 'warning' | 'error';
-}
-
-type HudTab = 'visualizer' | 'console' | 'telemetry';
-
-// Per-run access token, injected by `codeline serve-web` into index.html as
-// <meta name="codeline-token">. Every /api request must send it.
-const CODELINE_TOKEN: string =
-  document.querySelector<HTMLMetaElement>('meta[name="codeline-token"]')?.content ?? '';
-
-const apiHeaders = (): Record<string, string> => ({
-  'Content-Type': 'application/json',
-  'X-Codeline-Token': CODELINE_TOKEN,
-});
+const LANGS = 'Python · JavaScript · TypeScript · TSX · Rust · Go · Java · C · HTML · CSS';
+const NON_CODE = new Set(['Loose', 'Heading']);
 
 export const App: React.FC = () => {
-  // ── Codebase picker state ──────────────────────────────────────────────────
-  // 'picker'   : no codebase open yet, show the landing picker screen
-  // 'opening'  : web/open is in-flight, show progress
-  // 'ready'    : codebase loaded, show the full dashboard
-  type AppStage = 'picker' | 'opening' | 'ready';
-  const [stage, setStage] = useState<AppStage>('picker');
-  const [pickerPath, setPickerPath] = useState('');
-  const [pickerError, setPickerError] = useState('');
-  const [openingStats, setOpeningStats] = useState<{ symbols: number; edges: number } | null>(null);
+  const [stage, setStage] = useState<Stage>('checking');
+  const [root, setRoot] = useState('');
+  const [path, setPath] = useState('');
+  const [openError, setOpenError] = useState('');
   const [activePath, setActivePath] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [elapsed, setElapsed] = useState(0);
 
-  // Boot log text (used on the opening progress screen)
-  const [bootLog, setBootLog] = useState('BOOTING PROTOCOLS...');
-  
-  // Connection states
-  const [isConnected, setIsConnected] = useState(false);
-  
-  // Index data from the server
-  const [files, setFiles] = useState<Record<string, RichSymbol[]>>({});
-  const [skeleton, setSkeleton] = useState<SkeletonNode[]>([]);
-  const [nodes, setNodes] = useState<RichSymbol[]>([]);
-  const [edges, setEdges] = useState<RichEdge[]>([]);
-  const [undoAvailable, setUndoAvailable] = useState(false);
-  
-  // Active selection states
-  const [activeSymbol, setActiveSymbol] = useState<string | null>(null);
-  const [nodeView, setNodeView] = useState<NodeView | null>(null);
-  const [context, setContext] = useState<ContextView | null>(null);
-  const [impactHits, setImpactHits] = useState<ImpactHit[]>([]);
-  
-  // Primary Tabs
-  const [activeHudTab, setActiveHudTab] = useState<HudTab>('visualizer');
-  
-  // Secondary local tabs
-  const [consoleRightTab, setConsoleRightTab] = useState<'context' | 'impact'>('context');
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [state, setState] = useState<IndexState | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [offline, setOffline] = useState(false);
 
-  const addLog = useCallback((message: string, type: 'info' | 'success' | 'warning' | 'error' = 'info') => {
-    const newEntry: LogEntry = {
-      id: Math.random().toString(),
-      message,
-      timestamp: new Date().toLocaleTimeString(),
-      type
-    };
-    setLogs(prev => [newEntry, ...prev]);
+  const [scopes, setScopes] = useState<Set<string>>(new Set());
+  const [kinds, setKinds] = useState<Set<LinkKind>>(new Set(['calls', 'imports']));
+  const [selFile, setSelFile] = useState<string | null>(null);
+  const [selLink, setSelLink] = useState<FileLink | null>(null);
+
+  const [view, setView] = useState<'map' | 'symbol'>('map');
+  const [sym, setSym] = useState<OpenSymbol | null>(null);
+  const [symError, setSymError] = useState('');
+  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+
+  // ── loading ────────────────────────────────────────────────────────────
+  const loadState = useCallback(async (): Promise<IndexState | null> => {
+    setSyncing(true);
+    try {
+      const s = await rpc<IndexState>('web/state');
+      setState(s);
+      setOffline(false);
+      setScopes(prev => {
+        const all = scopesOf(s).map(x => x.scope);
+        const kept = new Set([...prev].filter(p => all.includes(p)));
+        return kept.size ? kept : new Set(all.slice(0, 1));
+      });
+      tool<HistoryEntry[]>('history').then(setHistory).catch(() => setHistory([]));
+      return s;
+    } catch {
+      setOffline(true);
+      return null;
+    } finally {
+      setSyncing(false);
+    }
   }, []);
 
-  // JSON-RPC call to /api
-  const callRpc = useCallback(async (method: string, params: any = {}): Promise<any> => {
-    try {
-      const response = await fetch('/api', {
-        method: 'POST',
-        headers: apiHeaders(),
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: Math.floor(Math.random() * 1000),
-          method,
-          params
-        })
-      });
-      
-      if (!response.ok) {
-        throw new Error(`HTTP error ${response.status}`);
-      }
-      
-      const json = await response.json();
-      if (json.error) {
-        throw new Error(json.error.message || 'RPC Error');
-      }
-      
-      return json.result;
-    } catch (err: any) {
-      console.error(`RPC call failed: ${method}`, err);
-      addLog(`[FAIL] ${method.toUpperCase()}: ${err.message}`, 'error');
-      setIsConnected(false);
-      throw err;
-    }
-  }, [addLog]);
-
-  // Load overall dashboard state
-  const loadDashboardState = useCallback(async () => {
-    try {
-      addLog('Re-scanning code workspace structures...', 'info');
-      const state = await callRpc('web/state');
-      if (state) {
-        setFiles(state.files || {});
-        setSkeleton(state.skeleton || []);
-        setNodes(state.nodes || []);
-        setEdges(state.edges || []);
-        setUndoAvailable(state.undo_available || false);
-        setIsConnected(true);
-        addLog(`System Scan OK: ${state.nodes.length} symbols, ${state.edges.length} edge vectors resolved.`, 'success');
-      }
-    } catch (err) {
-      setIsConnected(false);
-    }
-  }, [callRpc, addLog]);
-
-  // ── Open a codebase via web/open RPC ──────────────────────────────────────
-  const openCodebase = useCallback(async (path: string) => {
-    if (!path.trim()) {
-      setPickerError('Please enter a valid directory path.');
-      return;
-    }
-    setPickerError('');
-    setStage('opening');
-    setOpeningStats(null);
-    try {
-      const response = await fetch('/api', {
-        method: 'POST',
-        headers: apiHeaders(),
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'web/open', params: { path: path.trim() } })
-      });
-      const json = await response.json();
-      if (json.error) throw new Error(json.error.message);
-      const result = json.result;
-      setOpeningStats({ symbols: result.symbols, edges: result.edges });
-      setActivePath(path.trim());
-      // Brief pause so the user sees the stats before the dashboard loads
-      setTimeout(async () => {
-        await loadDashboardState();
-        setStage('ready');
-      }, 900);
-    } catch (err: any) {
-      setPickerError(err.message || 'Failed to open codebase. Check the path and try again.');
-      setStage('picker');
-    }
-  }, [loadDashboardState]);
-
-  // Cycles the progress text while a codebase is opening
   useEffect(() => {
-    if (stage !== 'opening') return;
-    const bootSteps = [
-      { text: 'WALKING FILE TREE...', delay: 0 },
-      { text: 'HASHING CONTENT...', delay: 300 },
-      { text: 'PARSING SYMBOLS...', delay: 700 },
-      { text: 'RESOLVING CALL GRAPH...', delay: 1100 },
-    ];
-    bootSteps.forEach((step) => {
-      setTimeout(() => setBootLog(step.text), step.delay);
-    });
+    rpc<{ open: boolean; root?: string }>('web/open', {})
+      .then(async r => {
+        setRoot(r.root ?? '');
+        setPath(p => p || r.root || '');
+        if (r.open) {
+          setActivePath(r.root ?? '');
+          if (await loadState()) setStage('ready');
+          else setStage('start');
+        } else setStage('start');
+      })
+      .catch(() => { setOffline(true); setStage('start'); });
+  }, [loadState]);
+
+  const openRepo = async (p: string) => {
+    if (!p.trim()) return;
+    setOpenError('');
+    setStage('indexing');
+    setActivePath(p.trim());
+    try {
+      const r = await rpc<{ path: string }>('web/open', { path: p.trim() });
+      setActivePath(r.path);
+      setSelFile(null); setSelLink(null); setSym(null); setView('map'); setOutcome(null); setScopes(new Set());
+      if (await loadState()) setStage('ready');
+      else { setOpenError('The repository opened, but its index could not be loaded. Check the terminal running codeline serve-web.'); setStage('start'); }
+    } catch (e: any) {
+      setOpenError(e.message || 'Could not open that folder.');
+      setStage('start');
+    }
+  };
+
+  useEffect(() => {
+    if (stage !== 'indexing') return;
+    const t0 = performance.now();
+    setElapsed(0);
+    const t = setInterval(() => setElapsed((performance.now() - t0) / 1000), 100);
+    return () => clearInterval(t);
   }, [stage]);
 
-  // Load symbol-specific context, code, and blast radius
-  const loadSymbolDetails = useCallback(async (symbolId: string) => {
-    setActiveSymbol(symbolId);
-    setActiveHudTab('console'); // Show the code editor in the center panel
-    addLog(`Loading telemetry vectors for '${symbolId.split('#').pop()}'`, 'info');
-    
+  // ── the map ────────────────────────────────────────────────────────────
+  const allScopes = useMemo(() => (state ? scopesOf(state) : []), [state]);
+  const map = useMemo(() => (state ? buildMap(state, scopes, kinds) : null), [state, scopes, kinds]);
+
+  useEffect(() => {
+    if (map && selFile && !map.files.has(selFile)) { setSelFile(null); setSelLink(null); }
+    if (map && selLink && !map.links.some(l => l.from === selLink.from && l.to === selLink.to)) setSelLink(null);
+  }, [map, selFile, selLink]);
+
+  const selectFile = (f: string | null) => { setSelFile(f); setSelLink(null); setDrawer(false); };
+  const selectLink = (l: FileLink) => {
+    if (l.from !== selFile && l.to !== selFile) setSelFile(l.from);
+    setSelLink(l);
+  };
+  const toggle = <T,>(set: Set<T>, v: T, keepOne = true) => {
+    const next = new Set(set);
+    if (next.has(v)) { if (!keepOne || next.size > 1) next.delete(v); } else next.add(v);
+    return next;
+  };
+
+  // ── symbols ────────────────────────────────────────────────────────────
+  const openSymbol = useCallback(async (id: string, keepOutcome = false) => {
+    setView('symbol');
+    setDrawer(false);
+    setSymError('');
+    if (!keepOutcome) setOutcome(null);
     try {
-      const [readRes, contextRes, impactRes] = await Promise.all([
-        callRpc('read', { symbol: symbolId }),
-        callRpc('context', { symbol: symbolId }),
-        callRpc('impact', { symbol: symbolId, depth: 3 })
+      const [view, ctx, impact] = await Promise.all([
+        tool<NodeView>('read', { symbol: id }),
+        tool<ContextView>('context', { symbol: id }).catch(() => null),
+        tool<ImpactHit[]>('impact', { symbol: id, depth: 3 }).catch(() => []),
       ]);
-
-      if (readRes) {
-        setNodeView(JSON.parse(readRes));
-      }
-      if (contextRes) {
-        setContext(JSON.parse(contextRes));
-      }
-      if (impactRes) {
-        setImpactHits(JSON.parse(impactRes));
-      }
-      
-      addLog(`Diagnostics complete: symbol vectors loaded.`, 'success');
-    } catch (err: any) {
-      addLog(`Diagnostics failed: ${err.message}`, 'error');
+      setSym({ id: view.id, view, ctx, impact });
+    } catch (e: any) {
+      setSymError(e.message || 'Could not read that symbol.');
     }
-  }, [callRpc, addLog]);
+  }, []);
 
-  // Handle replace_body (Save Code)
-  const handleSaveCode = async (symbolId: string, newCode: string, expectedHash: string): Promise<boolean> => {
-    addLog(`Initiating CAS transaction write: '${symbolId.split('#').pop()}'...`, 'info');
-    try {
-      const result = await callRpc('replace_body', {
-        symbol: symbolId,
-        new_code: newCode,
-        expected_hash: expectedHash
-      });
-
-      if (result) {
-        const receipt = JSON.parse(result);
-        if (receipt.ok) {
-          addLog(`CAS commit successful. Core synchronized.`, 'success');
-          await loadDashboardState();
-          await loadSymbolDetails(symbolId);
-          return true;
-        } else {
-          addLog(`CAS rejected: ${receipt.warnings.join(', ')}`, 'warning');
-          return false;
-        }
-      }
-      return false;
-    } catch (err: any) {
-      addLog(`CAS critical write fault: ${err.message}`, 'error');
-      return false;
+  const openFile = (file: string) => {
+    if (!state) return;
+    const syms = (state.files[file] ?? []).filter(s => !NON_CODE.has(s.kind));
+    if (!syms.length) return;
+    const degree = new Map<string, number>();
+    for (const e of state.edges) {
+      if (e.kind === 'Contains') continue;
+      degree.set(e.from, (degree.get(e.from) ?? 0) + 1);
+      degree.set(e.to, (degree.get(e.to) ?? 0) + 1);
     }
+    const best = [...syms].sort((a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0))[0];
+    openSymbol(best.id);
   };
 
-  // Handle symbol rename refactoring
-  const handleRenameSymbol = async (symbolId: string, newName: string): Promise<boolean> => {
-    addLog(`Executing global identifier refactoring: '${symbolId.split('#').pop()}' -> '${newName}'`, 'warning');
-    try {
-      const result = await callRpc('rename', {
-        symbol: symbolId,
-        new_name: newName
-      });
-
-      if (result) {
-        const receipt = JSON.parse(result);
-        if (receipt.ok) {
-          addLog(`Refactored ${receipt.rewritten_sites} symbols across ${receipt.files_changed.length} files.`, 'success');
-          await loadDashboardState();
-          if (receipt.new_id) {
-            await loadSymbolDetails(receipt.new_id);
-          } else {
-            setActiveSymbol(null);
-            setNodeView(null);
-            setContext(null);
-            setImpactHits([]);
-          }
-          return true;
-        } else {
-          addLog(`Refactoring aborted: ${receipt.warnings.join(', ')}`, 'warning');
-          return false;
-        }
-      }
-      return false;
-    } catch (err: any) {
-      addLog(`Refactoring fault: ${err.message}`, 'error');
-      return false;
-    }
+  const backToMap = () => {
+    if (sym) { setSelFile(fileOf(sym.id)); setSelLink(null); }
+    setView('map');
   };
 
-  // Handle symbol deletion
-  const handleDeleteSymbol = async (symbolId: string, expectedHash: string): Promise<boolean> => {
-    addLog(`Initiating deletion sequence on '${symbolId}'`, 'warning');
+  // ── writes ─────────────────────────────────────────────────────────────
+  const commit = async (code: string) => {
+    if (!sym) return false;
+    setBusy(true);
+    const readHash = sym.view.content_hash;
     try {
-      const result = await callRpc('delete_symbol', {
-        symbol: symbolId,
-        expected_hash: expectedHash
-      });
-
-      if (result) {
-        const receipt = JSON.parse(result);
-        if (receipt.ok) {
-          addLog(`Symbol removed. Files edited successfully.`, 'success');
-          await loadDashboardState();
-          setActiveSymbol(null);
-          setNodeView(null);
-          setContext(null);
-          setImpactHits([]);
-          setActiveHudTab('visualizer');
-          return true;
-        }
-      }
+      const r = await tool<EditReceipt>('replace_body', { symbol: sym.id, new_code: code, expected_hash: readHash });
+      setOutcome({ kind: 'committed', action: 'replace_body', symbol: sym.id, readHash, receipt: r });
+      await loadState();
+      await openSymbol(r.id_changed && r.new_ids[0] ? r.new_ids[0] : r.symbol || sym.id, true);
+      return r.ok;
+    } catch (e: any) {
+      setOutcome({ kind: 'rejected', action: 'replace_body', symbol: sym.id, message: e.message ?? String(e) });
       return false;
-    } catch (err: any) {
-      addLog(`Deletion failed: ${err.message}`, 'error');
-      return false;
-    }
+    } finally { setBusy(false); }
   };
 
-  // Handle transaction undo
-  const handleUndo = async () => {
-    addLog('Requesting rollback of last write transaction...', 'warning');
+  const rename = async (name: string) => {
+    if (!sym) return false;
+    setBusy(true);
     try {
-      const result = await callRpc('undo');
-      if (result) {
-        const resObj = JSON.parse(result);
-        addLog(`Rollback complete. Restored files: ${resObj.restored_files.join(', ')}`, 'success');
-        await loadDashboardState();
-        if (activeSymbol) {
-          await loadSymbolDetails(activeSymbol);
-        }
+      const r = await tool<{ ok: boolean; new_id?: string | null; rewritten_sites: number; files_changed: string[]; remaining_total: number; warnings: string[] }>('rename', { symbol: sym.id, new_name: name });
+      if (!r.ok) {
+        setOutcome({ kind: 'rejected', action: 'rename', symbol: sym.id, message: r.warnings.join('\n') || 'The rename was refused.' });
+        return false;
       }
-    } catch (err: any) {
-      addLog(`Rollback failed: ${err.message}`, 'error');
-    }
+      setOutcome({ kind: 'renamed', symbol: sym.id, to: name, sites: r.rewritten_sites, files: r.files_changed, remaining: r.remaining_total, warnings: r.warnings });
+      await loadState();
+      if (r.new_id) await openSymbol(r.new_id, true);
+      return true;
+    } catch (e: any) {
+      setOutcome({ kind: 'rejected', action: 'rename', symbol: sym.id, message: e.message ?? String(e) });
+      return false;
+    } finally { setBusy(false); }
   };
 
-  // ── Picker landing screen ─────────────────────────────────────────────────
-  if (stage === 'picker') {
+  const remove = async () => {
+    if (!sym) return false;
+    setBusy(true);
+    try {
+      const r = await tool<EditReceipt>('delete_symbol', { symbol: sym.id, expected_hash: sym.view.content_hash });
+      if (!r.ok) {
+        setOutcome({ kind: 'rejected', action: 'delete_symbol', symbol: sym.id, message: r.warnings.join('\n') || 'The delete was refused.' });
+        return false;
+      }
+      setOutcome({ kind: 'deleted', symbol: sym.id, file: sym.view.file });
+      await loadState();
+      setSelFile(sym.view.file); setSelLink(null); setSym(null); setView('map');
+      return true;
+    } catch (e: any) {
+      setOutcome({ kind: 'rejected', action: 'delete_symbol', symbol: sym.id, message: e.message ?? String(e) });
+      return false;
+    } finally { setBusy(false); }
+  };
+
+  const undo = async () => {
+    setBusy(true);
+    try {
+      const r = await tool<{ restored_files: string[] }>('undo');
+      setOutcome({ kind: 'undone', files: r.restored_files });
+      await loadState();
+      if (sym && view === 'symbol') {
+        try { await openSymbol(sym.id, true); } catch { setView('map'); }
+      }
+    } catch (e: any) {
+      setOutcome({ kind: 'rejected', action: 'undo', symbol: sym?.id ?? '', message: e.message ?? String(e) });
+    } finally { setBusy(false); }
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.key !== 'Escape' || t instanceof HTMLInputElement || t.closest('.monaco-editor')) return;
+      if (drawer) setDrawer(false);
+      else if (view === 'map') { setSelFile(null); setSelLink(null); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [drawer, view]);
+
+  // ── screens ────────────────────────────────────────────────────────────
+  const readOnly = state?.read_only ?? true;
+  const undoReady = !!state?.undo_available && !readOnly;
+
+  const topbar = (ready: boolean) => (
+    <header className="topbar">
+      {ready && <button className="btn small drawer-toggle" onClick={() => setDrawer(d => !d)} aria-expanded={drawer}>☰ Files</button>}
+      <span className="brand">CODELINE</span>
+      {ready && <span className="path" title={activePath}>{activePath}</span>}
+      {ready && <button className="link" onClick={() => { setPath(activePath || root); setStage('start'); }}>Change</button>}
+      <div className="status">
+        {!ready && <span className="item"><span className={`lamp${offline ? ' red' : ''}`} />{offline ? 'Server not reachable' : stage === 'indexing' ? 'Indexing' : 'No repository open'}</span>}
+        {ready && <>
+          <span className="item">
+            <span className={`lamp ${offline ? 'red' : syncing ? 'amber blink' : 'green'}`} />
+            {offline ? 'Offline' : syncing ? 'Syncing' : 'Synced'}
+          </span>
+          {state && <span className="item count num">{state.nodes.length.toLocaleString()} symbols · {state.edges.length.toLocaleString()} edges</span>}
+          <span className="item mode"><span className={`lamp ${readOnly ? 'white' : 'amber'}`} />{readOnly ? 'Read-only' : 'Writable'}</span>
+          {undoReady && <button className="btn small" onClick={undo} disabled={busy}>Undo</button>}
+          <button className="btn small" onClick={() => loadState()} disabled={syncing}>Rescan</button>
+        </>}
+      </div>
+    </header>
+  );
+
+  if (stage === 'checking') return <div className="app">{topbar(false)}<div /></div>;
+
+  if (stage === 'start') {
     return (
-      <div className="picker-screen">
-        <div className="picker-card">
-          <div className="picker-logo">CODELINE</div>
-          <div className="picker-tagline">Write-through code intelligence</div>
-
-          <div className="picker-divider" />
-
-          <label className="picker-label" htmlFor="picker-input">
-            LOCAL CODEBASE PATH
-          </label>
-          <div className="picker-input-row">
-            <input
-              id="picker-input"
-              ref={inputRef}
-              className="picker-input"
-              type="text"
-              placeholder={navigator.platform.startsWith('Win')
-                ? 'C:\\Users\\you\\your-project'
-                : '/home/you/your-project'}
-              value={pickerPath}
-              onChange={e => { setPickerPath(e.target.value); setPickerError(''); }}
-              onKeyDown={e => { if (e.key === 'Enter') openCodebase(pickerPath); }}
-              autoFocus
-              spellCheck={false}
-            />
-            <button
-              className="picker-btn"
-              onClick={() => openCodebase(pickerPath)}
-              disabled={!pickerPath.trim()}
-            >
-              OPEN →
-            </button>
-          </div>
-
-          {pickerError && (
-            <div className="picker-error">{pickerError}</div>
-          )}
-
-          <div className="picker-hint">
-            Paste the path of the directory given to <code>codeline serve-web</code>,
-            or of a directory inside it. Codeline will index it and render the
-            symbol graph.
-          </div>
-
-          <div className="picker-supported">
-            <span className="picker-supported-label">SUPPORTED</span>
-            {['Python', 'JavaScript', 'TypeScript', 'React', 'Rust', 'Go', 'Java', 'C', 'HTML', 'CSS'].map(lang => (
-              <span key={lang} className="picker-lang-tag">{lang}</span>
-            ))}
-          </div>
-        </div>
+      <div className="app">
+        {topbar(false)}
+        <main className="splash">
+          <form className="splash-inner" onSubmit={e => { e.preventDefault(); openRepo(path); }}>
+            <div>
+              <div className="label">Open a repository</div>
+              <h1>See what connects to what.</h1>
+              <p>Codeline indexes the folder and draws how its files and symbols link up. Only the folder you started <span className="mono" style={{ color: 'var(--t-hi)' }}>codeline serve-web</span> with, or a folder inside it, can be opened.</p>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <label className="field" style={{ flex: 1, padding: '11px 12px', fontSize: 14 }}>
+                <input id="repo-path" value={path} onChange={e => { setPath(e.target.value); setOpenError(''); }} placeholder={root || '/path/to/repo'} spellCheck={false} autoFocus aria-label="Repository path" />
+              </label>
+              <button className="btn primary" style={{ padding: '0 18px' }} disabled={!path.trim()}>Open</button>
+            </div>
+            {openError && <div className="error"><span className="lamp red" style={{ marginTop: 5 }} /><span>{openError}</span></div>}
+            {offline && <div className="error"><span className="lamp red" style={{ marginTop: 5 }} /><span>The Codeline server is not answering. Check that <span className="mono">codeline serve-web</span> is still running, then reload this page.</span></div>}
+            <div className="langs">{LANGS}</div>
+          </form>
+        </main>
       </div>
     );
   }
 
-  // ── Indexing progress screen ──────────────────────────────────────────────
-  if (stage === 'opening') {
+  if (stage === 'indexing') {
     return (
-      <div className="hud-boot-screen">
-        <div className="quantum-ring" />
-        <div className="hud-boot-log">{bootLog}</div>
-        {openingStats && (
-          <div className="picker-stats-reveal">
-            <span>{openingStats.symbols.toLocaleString()} SYMBOLS</span>
-            <span className="picker-stats-dot">·</span>
-            <span>{openingStats.edges.toLocaleString()} EDGES</span>
+      <div className="app">
+        {topbar(false)}
+        <main className="splash">
+          <div className="splash-inner" role="status" aria-live="polite">
+            <div>
+              <div className="label">Building the index</div>
+              <h1 className="mono" style={{ fontSize: 22, overflowWrap: 'anywhere' }}>{activePath}</h1>
+            </div>
+            <div className="progress-track"><i /></div>
+            <div style={{ display: 'flex', gap: 40, font: '12px var(--font-mono)', color: 'var(--t-mid)' }}>
+              <div><div className="label" style={{ marginBottom: 6 }}>Elapsed</div><div className="num" style={{ font: '600 22px var(--font-display)', color: 'var(--t-hi)' }}>{elapsed.toFixed(1)} s</div></div>
+            </div>
+            <p>Parsing files and resolving links. A first index of a large repository can take a while; later opens reuse the saved index and only re-read files that changed.</p>
           </div>
-        )}
-        <div className="picker-opening-path">{activePath}</div>
+        </main>
       </div>
     );
   }
+
+  if (!state || !map) return <div className="app">{topbar(true)}<div /></div>;
+
+  const scopeLabel = [...scopes].map(s => (s === '.' ? 'root' : s + '/')).join(' + ');
+  const fileList = [...map.files.keys()];
+  const symFile = sym ? fileOf(sym.id) : null;
 
   return (
-    <div className="hud-grid">
-      {/* Header */}
-      <header style={{ 
-        display: 'flex', 
-        justifyContent: 'space-between', 
-        alignItems: 'flex-start'
-      }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <h1 style={{ fontSize: '1.4rem', fontWeight: 200, letterSpacing: '14px', margin: 0, color: 'var(--quantum-white)', textShadow: 'var(--glow-white)' }}>
-            CODELINE
-          </h1>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{ width: '4px', height: '4px', background: 'var(--quantum-gold)', borderRadius: '50%', boxShadow: 'var(--glow-gold)' }} />
-            <span
-              title={activePath}
-              style={{ fontSize: '0.6rem', color: 'var(--quantum-dim)', letterSpacing: '4px', fontWeight: 300, maxWidth: '320px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'default' }}
-            >
-              {activePath || 'QUANTUM STATE ACTIVE'}
-            </span>
-            <button
-              onClick={() => { setStage('picker'); setPickerPath(activePath); }}
-              style={{
-                background: 'transparent', border: 'none', color: 'var(--quantum-dim)',
-                fontSize: '0.55rem', letterSpacing: '3px', cursor: 'pointer',
-                fontFamily: 'var(--font-sans)', fontWeight: 200, padding: 0,
-                transition: 'var(--transition-fast)'
-              }}
-              onMouseEnter={e => { e.currentTarget.style.color = 'var(--quantum-gold)'; }}
-              onMouseLeave={e => { e.currentTarget.style.color = 'var(--quantum-dim)'; }}
-            >
-              [ CHANGE ]
-            </button>
+    <div className="app">
+      {topbar(true)}
+      <div className="body">
+        <aside className={`left${drawer ? ' open' : ''}`} aria-label="Files">
+          {view === 'symbol' && <div style={{ padding: '12px 12px 0' }}><button className="btn small" onClick={backToMap}>← Map</button></div>}
+          <SearchBar files={fileList} onSelectFile={f => { setView('map'); selectFile(f); }} onSelectSymbol={id => openSymbol(id)} />
+          <div className="scroll">
+            {view === 'map'
+              ? <FileList map={map} selected={selFile} onSelect={selectFile} />
+              : symFile && <SymbolOutline file={symFile} symbols={state.files[symFile] ?? []} active={sym?.id ?? null} onOpen={id => openSymbol(id)} />}
           </div>
-        </div>
-        
-        <nav style={{ display: 'flex', gap: '48px', marginTop: '6px' }}>
-          <button 
-            className={`quantum-nav-btn ${activeHudTab === 'visualizer' ? 'active' : ''}`}
-            onClick={() => setActiveHudTab('visualizer')}
-          >
-            Graph Visualizer
-          </button>
-          <button 
-            className={`quantum-nav-btn ${activeHudTab === 'console' ? 'active' : ''}`}
-            onClick={() => setActiveHudTab('console')}
-            disabled={!activeSymbol}
-            style={{ opacity: !activeSymbol ? 0.4 : 1, cursor: !activeSymbol ? 'not-allowed' : 'pointer' }}
-          >
-            Code Console
-          </button>
-          <button 
-            className={`quantum-nav-btn ${activeHudTab === 'telemetry' ? 'active' : ''}`}
-            onClick={() => setActiveHudTab('telemetry')}
-          >
-            Telemetry Room
-          </button>
-        </nav>
+        </aside>
 
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '12px', marginTop: '6px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '0.6rem', letterSpacing: '4px', fontWeight: 300, color: isConnected ? 'var(--quantum-white)' : '#f87171' }}>
-              {isConnected ? 'UPLINK ESTABLISHED' : 'OFFLINE'}
-            </span>
-            <div style={{ 
-              width: '4px', height: '4px', borderRadius: '50%', 
-              background: isConnected ? 'var(--quantum-white)' : '#f87171', 
-              boxShadow: isConnected ? 'var(--glow-white)' : 'none' 
-            }} />
-          </div>
-          <button 
-            onClick={loadDashboardState} 
-            style={{ 
-              background: 'transparent', border: 'none', color: 'var(--quantum-gold)', 
-              fontSize: '0.6rem', letterSpacing: '4px', cursor: 'pointer', 
-              fontFamily: 'var(--font-sans)', fontWeight: 200, transition: 'var(--transition-fast)'
-            }}
-            onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--quantum-white)'; e.currentTarget.style.textShadow = 'var(--glow-white)'; }}
-            onMouseLeave={(e) => { e.currentTarget.style.color = 'var(--quantum-gold)'; e.currentTarget.style.textShadow = 'none'; }}
-          >
-            [ INITIATE RESCAN ]
-          </button>
-        </div>
-      </header>
-
-      {/* Main workspace panels */}
-      <main className="hud-body-grid">
-        {/* Left: search and file tree */}
-        <section className="hud-side-panel hud-panel">
-          
-          <div style={{ padding: '16px 0', borderBottom: '1px solid var(--quantum-faint)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', letterSpacing: '4px', fontSize: '0.65rem', color: 'var(--quantum-dim)', fontWeight: 300 }}>
-              <span>FILE SYSTEM</span>
-              <span style={{ color: 'var(--quantum-gold)' }}>SYNCED</span>
-            </div>
-            <SearchBar onSelectSymbol={loadSymbolDetails} callRpc={callRpc} />
-          </div>
-          
-          <div className="hud-panel-body">
-            <FileTree files={files} skeleton={skeleton} activeSymbol={activeSymbol} onSelectSymbol={loadSymbolDetails} />
-          </div>
-        </section>
-
-        {/* Center view layout based on active primary tab */}
-        <section className="hud-panel active" style={{ height: '100%', display: 'flex', flexDirection: 'column', position: 'relative' }}>
-          <div className="hud-ch-tl hud-crosshair"></div>
-          <div className="hud-ch-tr hud-crosshair"></div>
-          <div className="hud-ch-bl hud-crosshair"></div>
-          <div className="hud-ch-br hud-crosshair"></div>
-          <div className="scanline-overlay"></div>
-
-          {activeHudTab === 'visualizer' && (
-            <div style={{ flex: 1, position: 'relative' }}>
-              <div className="hud-graph-bg"></div>
-              <GraphView 
-                nodes={nodes} 
-                edges={edges} 
-                activeSymbol={activeSymbol} 
-                onSelectSymbol={loadSymbolDetails} 
-              />
-            </div>
-          )}
-
-          {activeHudTab === 'console' && (
-            <div style={{ flex: 1, height: '100%' }}>
-              <CodeEditor 
-                nodeView={nodeView} 
-                onSave={handleSaveCode}
-                onRename={handleRenameSymbol}
-                onDelete={handleDeleteSymbol}
-              />
-            </div>
-          )}
-
-          {activeHudTab === 'telemetry' && (
-            <div className="hud-panel-body">
-              <TelemetryPanel
-                nodes={nodes}
-                edges={edges}
-                undoAvailable={undoAvailable}
-                onRefresh={loadDashboardState}
-              />
-            </div>
-          )}
-        </section>
-
-        {/* Right: relations, blast radius, and log */}
-        <section className="hud-side-panel" style={{ gap: '16px' }}>
-          {/* Relations / blast radius tabs */}
-          <div className="hud-panel" style={{ flex: 3, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-            <div className="hud-ch-tl hud-crosshair"></div>
-            <div className="hud-ch-tr hud-crosshair"></div>
-            <div className="hud-ch-bl hud-crosshair"></div>
-            <div className="hud-ch-br hud-crosshair"></div>
-            <div className="scanline-overlay"></div>
-
-            <div className="hud-panel-title" style={{ padding: '0px' }}>
-              <div className="tab-bar" style={{ width: '100%', border: 'none', background: 'transparent' }}>
-                <button 
-                  className={`tab-btn ${consoleRightTab === 'context' ? 'active' : ''}`}
-                  onClick={() => setConsoleRightTab('context')}
-                  style={{ flex: 1, padding: '12px', justifyContent: 'center', fontFamily: 'var(--font-sans)' }}
-                >
-                  Core Relations
-                </button>
-                <button 
-                  className={`tab-btn ${consoleRightTab === 'impact' ? 'active' : ''}`}
-                  onClick={() => setConsoleRightTab('impact')}
-                  style={{ flex: 1, padding: '12px', justifyContent: 'center', fontFamily: 'var(--font-sans)' }}
-                >
-                  Blast Radius
-                </button>
+        <section className="center">
+          {view === 'map' ? (
+            <>
+              <div className="map-head">
+                <h2>{scopeLabel}</h2>
+                <div className="meta"><span><b className="num">{map.files.size}</b> files</span><span><b className="num">{map.links.length}</b> links</span></div>
+                <div className="controls">
+                  <button className={`btn small${kinds.has('calls') ? ' on' : ''}`} aria-pressed={kinds.has('calls')} onClick={() => setKinds(k => toggle(k, 'calls'))}>Calls</button>
+                  <button className={`btn small${kinds.has('imports') ? ' on' : ''}`} aria-pressed={kinds.has('imports')} onClick={() => setKinds(k => toggle(k, 'imports'))}>Imports</button>
+                  {allScopes.length > 1 && allScopes.slice(0, 5).map(s => (
+                    <button key={s.scope} className={`btn small${scopes.has(s.scope) ? ' on' : ''}`} aria-pressed={scopes.has(s.scope)} onClick={() => setScopes(x => toggle(x, s.scope))} title={`${s.symbols} symbols`}>
+                      {s.scope === '.' ? 'root' : s.scope + '/'}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-
-            <div className="hud-panel-body">
-              {consoleRightTab === 'context' ? (
-                <ContextPanel context={context} onSelectSymbol={loadSymbolDetails} />
-              ) : (
-                <BlastRadius symbolId={activeSymbol} hits={impactHits} onSelectSymbol={loadSymbolDetails} />
-              )}
-            </div>
-          </div>
-
-          {/* Transaction log */}
-          <div className="hud-panel" style={{ flex: 2, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '16px' }}>
-            <div className="hud-ch-tl hud-crosshair"></div>
-            <div className="hud-ch-tr hud-crosshair"></div>
-            <div className="hud-ch-bl hud-crosshair"></div>
-            <div className="hud-ch-br hud-crosshair"></div>
-            <div className="scanline-overlay"></div>
-
-            <TransactionLogs 
-              logs={logs} 
-              onUndo={handleUndo} 
-              undoAvailable={undoAvailable} 
-              isConnected={isConnected} 
-            />
-          </div>
+              <div className="map-canvas">
+                {map.files.size === 0
+                  ? <div className="map-empty">No code files in {scopeLabel}. Pick another folder above.</div>
+                  : <MapView map={map} selected={selFile} link={selLink} onSelectFile={selectFile} onSelectLink={selectLink} />}
+              </div>
+              <div className="map-legend">
+                  {selFile ? <><span style={{ color: 'var(--accent)' }}>━ links out of {selFile.split('/').pop()}</span><span style={{ color: 'var(--info)' }}>━ links into it</span><span>━ other links</span></>
+                           : <span>Click a file to light up its links · click a line to list its calls · Esc clears</span>}
+              </div>
+            </>
+          ) : symError ? (
+            <div className="map-empty"><span className="lamp red" /> {symError} <button className="btn small" onClick={backToMap} style={{ marginLeft: 8 }}>Back to map</button></div>
+          ) : sym ? (
+            <SymbolCenter view={sym.view} ctx={sym.ctx} readOnly={readOnly} busy={busy} onOpen={id => openSymbol(id)} onCommit={commit} onRename={rename} onDelete={remove} />
+          ) : (
+            <div className="map-empty">Loading…</div>
+          )}
         </section>
-      </main>
+
+        <aside className="right" aria-label="Details">
+          {outcome && (
+            <ReceiptCard outcome={outcome} undoReady={undoReady} onOpen={id => openSymbol(id)}
+                         onReload={() => sym && openSymbol(sym.id)} />
+          )}
+          {view === 'map' ? (
+            <FilePanel map={map} scopeLabel={scopeLabel} selected={selFile} link={selLink}
+                       onSelectFile={selectFile} onSelectLink={selectLink} onOpenSymbol={id => openSymbol(id)} onOpenFile={openFile} />
+          ) : (
+            <div className="scroll">
+              {sym && <ImpactList key={sym.id} hits={sym.impact} onOpen={id => openSymbol(id)} />}
+              <HistoryList entries={history} />
+            </div>
+          )}
+        </aside>
+      </div>
     </div>
   );
 };
+
 export default App;
