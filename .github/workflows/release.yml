@@ -10,38 +10,43 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.target }})
+    name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-          - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { os: ubuntu-latest, targets: "x86_64-unknown-linux-gnu", ext: "" }
+          # One macOS job builds both Mac binaries, so a release needs only
+          # one macOS runner.
+          - { os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin", ext: "" }
+          - { os: windows-latest, targets: "x86_64-pc-windows-msvc", ext: ".exe" }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         shell: bash
         run: |
-          name="codeline-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/codeline${{ matrix.ext }}" "$name/"
-          cp README.md LICENSE "$name/"
-          if [ "${{ matrix.ext }}" = ".exe" ]; then
-            7z a "$name.zip" "$name" > /dev/null
-          else
-            tar czf "$name.tar.gz" "$name"
-          fi
+          for target in ${{ matrix.targets }}; do
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            name="codeline-${GITHUB_REF_NAME}-${target}"
+            mkdir "$name"
+            cp "target/${target}/release/codeline${{ matrix.ext }}" "$name/"
+            cp README.md LICENSE "$name/"
+            if [ "${{ matrix.ext }}" = ".exe" ]; then
+              7z a "$name.zip" "$name" > /dev/null
+            else
+              tar czf "$name.tar.gz" "$name"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: codeline-*.*
+          name: binaries-${{ matrix.os }}
+          path: |
+            codeline-*.tar.gz
+            codeline-*.zip
 
   release:
     needs: build
