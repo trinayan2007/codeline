@@ -50,6 +50,9 @@ jobs:
 
   release:
     needs: build
+    # Publish whatever built: a platform whose runner was unavailable can be
+    # added later by re-running its job, which uploads into the same release.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -59,3 +62,4 @@ jobs:
         with:
           files: codeline-*
           generate_release_notes: true
+          fail_on_unmatched_files: true
