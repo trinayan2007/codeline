@@ -160,11 +160,18 @@ pub fn serve_http(root: &Path, port: u16, token: &str, read_only: bool) -> Resul
     let mut mask = open_mask(root, read_only)?;
     let server = tiny_http::Server::http(("127.0.0.1", port))
         .map_err(|e| anyhow::anyhow!("cannot bind 127.0.0.1:{port}: {e}"))?;
-    eprintln!("codeline: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`)");
+    eprintln!(
+        "codeline: MCP over http://127.0.0.1:{port}/mcp (send `Authorization: Bearer <token>`),\n\
+         \x20         or at the secret URL http://127.0.0.1:{port}/mcp/<token> for clients that cannot send headers"
+    );
 
     for mut request in server.incoming_requests() {
-        let path = request.url().split('?').next().unwrap_or("");
-        if path != "/mcp" {
+        let path = request.url().split('?').next().unwrap_or("").to_string();
+        // Two ways in: `/mcp` with `Authorization: Bearer <token>`, or the
+        // secret URL `/mcp/<token>` for clients that cannot send headers
+        // (ChatGPT connectors offer only OAuth or no authentication).
+        let url_token = path.strip_prefix("/mcp/").map(str::to_string);
+        if path != "/mcp" && url_token.is_none() {
             respond(request, 404, r#"{"error":"not found; the endpoint is /mcp"}"#, &[]);
             continue;
         }
@@ -178,7 +185,11 @@ pub fn serve_http(root: &Path, port: u16, token: &str, read_only: bool) -> Resul
             respond(request, 405, r#"{"error":"POST only"}"#, &[header("Allow", "POST")]);
             continue;
         }
-        if !netguard::bearer_ok(&request, token) {
+        let authorized = match &url_token {
+            Some(t) => netguard::ct_eq(t.as_bytes(), token.as_bytes()),
+            None => netguard::bearer_ok(&request, token),
+        };
+        if !authorized {
             respond(request, 401, r#"{"error":"unauthorized"}"#, &[header("WWW-Authenticate", "Bearer")]);
             continue;
         }

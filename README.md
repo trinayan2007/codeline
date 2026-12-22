@@ -7,6 +7,7 @@
 Connect any AI assistant that speaks [MCP](https://modelcontextprotocol.io) directly to your repository.<br>
 It reads, navigates and edits your code like a coding agent: no shell, no file access, no extra product.
 
+[![CI](https://github.com/trinayan2007/codeline/actions/workflows/ci.yml/badge.svg)](https://github.com/trinayan2007/codeline/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
 ![MCP](https://img.shields.io/badge/protocol-MCP-purple)
@@ -81,7 +82,10 @@ Other text files are indexed whole; binary and very large files appear in the tr
 
 ## Quick start
 
-**1. Build**
+**1. Install**
+
+Download a binary for Linux, macOS or Windows from
+[Releases](https://github.com/trinayan2007/codeline/releases), or build it:
 
 ```bash
 git clone https://github.com/trinayan2007/codeline
@@ -96,14 +100,16 @@ export CODELINE_TOKEN="$(openssl rand -hex 24)"   # or --token-file <path>
 codeline serve /path/to/repo --http 7461          # http://127.0.0.1:7461/mcp
 ```
 
-Put an HTTPS tunnel in front of it, then add the tunnel URL (ending in `/mcp`)
-as a custom MCP connector in your assistant. Every request must send
-`Authorization: Bearer <token>`.
+Put an HTTPS tunnel in front of it, then add it as a custom MCP connector in
+your assistant. Clients that can send headers use the URL ending in `/mcp`
+with `Authorization: Bearer <token>`. **ChatGPT** connectors offer only OAuth
+or no authentication, so use the secret URL `https://<tunnel>/mcp/<token>`
+with "No authentication": step by step in [docs/chatgpt.md](docs/chatgpt.md).
 
 - The token comes from `--token-file`, then `CODELINE_TOKEN`; with neither, one
   is generated and printed once at startup. It must be at least 16 characters.
   `--token <value>` still works but is visible in the process list.
-- Only `POST /mcp` is served. A request with an `Origin` header that is not
+- Only `POST /mcp` and `POST /mcp/<token>` are served. A request with an `Origin` header that is not
   local is refused; clients that send no `Origin` are fine. A JSON-RPC batch
   may hold at most 50 calls.
 - `--read-only` removes the change tools (`edit`, `replace_body`,

@@ -42,6 +42,15 @@ fn check_syntax(file: &str, bytes: &[u8]) -> Result<()> {
 const IMPACT_LIMIT: usize = 25;
 const IMPACT_DEPTH: u32 = 3;
 const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// The null device, used to give git an empty global config and hooks path.
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+const HOOKS_OFF: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const HOOKS_OFF: &str = "core.hooksPath=/dev/null";
 /// Time limit for one grep call.
 const GREP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -591,11 +600,11 @@ impl Mask {
             // diff, textconv or pager, and no system/global config.
             cmd.current_dir(&self.root)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .args([
                     "-c", "core.fsmonitor=false",
-                    "-c", "core.hooksPath=/dev/null",
+                    "-c", HOOKS_OFF,
                     "-c", "diff.external=",
                     "-c", "core.pager=cat",
                     "--no-pager",

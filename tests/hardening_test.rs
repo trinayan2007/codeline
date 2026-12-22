@@ -689,3 +689,19 @@ fn http_clients_each_undo_only_their_own_edits() {
     assert!(fs::read_to_string(root.join("app.py")).unwrap().contains("'hi '"));
     assert!(fs::read_to_string(root.join("other.py")).unwrap().contains("'bye'"), "client B's edit must stay");
 }
+
+#[test]
+fn http_mcp_accepts_the_token_as_a_secret_url_path() {
+    let root = sample_repo("url-token");
+    let port = free_port();
+    let (_server, _stderr) = start_mcp(&root, port, &[]);
+    let json = [("Content-Type", "application/json")];
+    let list = rpc("tools/list", serde_json::json!({}));
+    let (status, _, body) = http(port, "POST", &format!("/mcp/{GOOD_TOKEN}"), &json, &list);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"read\""));
+    let (status, _, _) = http(port, "POST", "/mcp/wrong-token-0123456789", &json, &list);
+    assert_eq!(status, 401);
+    let (status, _, _) = http(port, "POST", "/mcp", &json, &list);
+    assert_eq!(status, 401, "the plain path still needs the bearer header");
+}
