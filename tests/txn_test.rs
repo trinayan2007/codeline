@@ -461,3 +461,19 @@ fn an_unusable_journal_key_disables_edits_loudly() {
         .unwrap();
     assert!(st.success());
 }
+
+#[test]
+#[cfg(unix)]
+fn the_journal_verifies_through_any_spelling_of_the_repo_path() {
+    let real = fixture("spelling");
+    write(&real, "a.py", "def f():\n    return 1\n");
+    let alias = fixture("spelling-alias");
+    fs::remove_dir_all(&alias).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    {
+        let mut mask = Mask::open(&real).unwrap();
+        mask.edit("f", "return 1", "return 2", None).unwrap();
+    }
+    let journal = codeline::txn::Journal::open(&alias, false);
+    assert_eq!(journal.entries().len(), 1, "an entry must verify through a symlinked path");
+}

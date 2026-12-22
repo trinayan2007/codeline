@@ -174,6 +174,11 @@ impl Journal {
     /// Opens the journal in `<root>/.codeline/journal`. With `create`
     /// false (read-only servers) nothing is created on disk.
     pub fn open(root: &Path, create: bool) -> Journal {
+        // Entries are bound to the repository path, so use one spelling of
+        // it: the same repository reached through a symlink (macOS's /var →
+        // /private/var, say) must verify the same entries.
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = canonical.as_path();
         let base = root.join(".codeline");
         let usable = match fs::symlink_metadata(&base) {
             Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
